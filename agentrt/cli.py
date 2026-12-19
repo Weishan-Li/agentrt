@@ -1,0 +1,101 @@
+"""Command-line entry: agentrt run --repo PATH --task "..."."""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import os
+import sys
+from pathlib import Path
+
+from langchain_core.messages import AIMessage, ToolMessage
+
+from agentrt.models import ModelConfig, build_chat_model
+from agentrt.observability import Pricing, Usage, pricing_for
+from agentrt.runtime import RunStatus, build_graph
+from agentrt.tools import Workspace, make_basic_tools
+
+DEFAULT_PROMPT = Path(__file__).resolve().parents[1] / "examples" / "coding_agent" / "system_prompt.md"
+
+
+def _load_dotenv(path: Path) -> None:
+    """Minimal .env loader; existing environment variables win."""
+    if not path.is_file():
+        return
+    for line in path.read_text(encoding="utf-8").splitlines():
+        line = line.strip()
+        if line and not line.startswith("#") and "=" in line:
+            key, _, value = line.partition("=")
+            os.environ.setdefault(key.strip(), value.strip())
+
+
+def _preview(text: str, limit: int = 300) -> str:
+    text = text.strip().replace("\n", " | ")
+    return text if len(text) <= limit else text[:limit] + " ..."
+
+
+def _format_usage(u: Usage, pricing: Pricing | None) -> str:
+    text = (
+        f"in={u.input_tokens:,} (cache hit {u.cache_hit_rate:.0%}) "
+        f"out={u.output_tokens:,}" + (f" (reasoning {u.reasoning_tokens:,})" if u.reasoning_tokens else "")
+    )
+    if pricing is not None and u.cost is not None:
+        text += f" cost={u.cost:.4f} {pricing.currency}"
+    return text
+
+
+async def run(repo: Path, task: str, system_prompt: str, max_steps: int) -> RunStatus:
+    config = ModelConfig.from_env()
+    pricing = pricing_for(config.model)
+    tools = make_basic_tools(Workspace(repo))
+    graph = build_graph(build_chat_model(config), tools, system_prompt, max_steps=max_steps, pricing=pricing)
+
+    final: dict = {}
+    total = Usage()
+    async for update in graph.astream(
+        {"task": task, "messages": [], "step": 0},
+        config={"recursion_limit": max_steps * 5 + 10},
+        stream_mode="updates",
+    ):
+        for node, delta in update.items():
+            delta = delta or {}
+            final.update({k: v for k, v in delta.items() if k not in ("messages", "usage")})
+            if "usage" in delta:
+                total = total + delta["usage"]
+                print(f"[model] {_format_usage(delta['usage'], pricing)}")
+            for msg in delta.get("messages", []):
+                if isinstance(msg, AIMessage):
+                    for call in msg.tool_calls:
+                        print(f"[call] {call['name']} {call['args']}")
+                    if not msg.tool_calls and msg.content:
+                        print(f"[agent] {msg.content}")
+                elif isinstance(msg, ToolMessage):
+                    print(f"[{msg.status}] {_preview(str(msg.content))}")
+    status = final.get("status", RunStatus.RUNNING)
+    print(f"\nstatus={status} steps={final.get('step', 0)} model={config.model}")
+    print(f"usage: {total.calls} calls, {_format_usage(total, pricing)}")
+    if pricing is None:
+        print("cost: unknown model price; set AGENTRT_PRICE_INPUT_HIT / _INPUT_MISS / _OUTPUT (per 1M tokens)")
+    return status
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(prog="agentrt")
+    sub = parser.add_subparsers(dest="command", required=True)
+    p_run = sub.add_parser("run", help="run the coding agent on a repository")
+    p_run.add_argument("--repo", type=Path, required=True, help="repository to work in")
+    p_run.add_argument("--task", required=True, help="task description")
+    p_run.add_argument("--system-prompt", type=Path, default=DEFAULT_PROMPT)
+    p_run.add_argument("--max-steps", type=int, default=30)
+    args = parser.parse_args(argv)
+
+    _load_dotenv(Path.cwd() / ".env")
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    system_prompt = args.system_prompt.read_text(encoding="utf-8")
+    status = asyncio.run(run(args.repo, args.task, system_prompt, args.max_steps))
+    return 0 if status == RunStatus.DONE else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
