@@ -43,3 +43,7 @@ Copy-Item -Recurse examples\buggy_repo $env:TEMP\buggy_repo
 - [ ] M4 权限
 - [ ] M5 记忆 + 服务化
 - [ ] M6 评测与发布
+
+## License
+
+[MIT](LICENSE)
