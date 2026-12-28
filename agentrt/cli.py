@@ -10,11 +10,20 @@ import sys
 from pathlib import Path
 
 from langchain_core.messages import AIMessage
+from langgraph.graph.state import CompiledStateGraph
 
 from agentrt.models import ModelConfig, build_chat_model
 from agentrt.observability import Pricing, ToolTrace, Usage, pricing_for
 from agentrt.runtime import RunStatus, build_graph
-from agentrt.tools import ToolExecutor, Workspace, make_basic_tools
+from agentrt.tools import (
+    McpConfig,
+    McpError,
+    ToolExecutor,
+    ToolRegistrationError,
+    Workspace,
+    connect_mcp_servers,
+    make_basic_tools,
+)
 
 DEFAULT_PROMPT = Path(__file__).resolve().parents[1] / "examples" / "coding_agent" / "system_prompt.md"
 
@@ -57,14 +66,33 @@ def _format_trace(t: ToolTrace) -> str:
 
 
 async def run(
-    repo: Path, task: str, system_prompt: str, max_steps: int, trace_file: Path | None = None
+    repo: Path,
+    task: str,
+    system_prompt: str,
+    max_steps: int,
+    trace_file: Path | None = None,
+    mcp_file: Path | None = None,
 ) -> RunStatus:
     config = ModelConfig.from_env()
     pricing = pricing_for(config.model)
     workspace = Workspace(repo)
-    tools = ToolExecutor(make_basic_tools(workspace), workspace, caller=getpass.getuser())
-    graph = build_graph(build_chat_model(config), tools, system_prompt, max_steps=max_steps, pricing=pricing)
+    registry = make_basic_tools(workspace)
+    servers = McpConfig.load(mcp_file).mcp_servers if mcp_file else {}
+    async with connect_mcp_servers(registry, servers, workspace.root):
+        tools = ToolExecutor(registry, workspace, caller=getpass.getuser())
+        graph = build_graph(build_chat_model(config), tools, system_prompt, max_steps=max_steps, pricing=pricing)
+        return await _stream(graph, task, max_steps, config.model, pricing, trace_file)
 
+
+async def _stream(
+    graph: CompiledStateGraph,
+    task: str,
+    max_steps: int,
+    model_name: str,
+    pricing: Pricing | None,
+    trace_file: Path | None,
+) -> RunStatus:
+    """Run the graph, printing each step and a summary."""
     final: dict = {}
     total = Usage()
     traces: list[ToolTrace] = []
@@ -94,7 +122,7 @@ async def run(
                     if not msg.tool_calls and msg.content:
                         print(f"[agent] {msg.content}")
     status = final.get("status", RunStatus.RUNNING)
-    print(f"\nstatus={status} steps={final.get('step', 0)} model={config.model}")
+    print(f"\nstatus={status} steps={final.get('step', 0)} model={model_name}")
     print(f"usage: {total.calls} calls, {_format_usage(total, pricing)}")
     failed = sum(t.status != "success" for t in traces)
     print(
@@ -115,13 +143,18 @@ def main(argv: list[str] | None = None) -> int:
     p_run.add_argument("--system-prompt", type=Path, default=DEFAULT_PROMPT)
     p_run.add_argument("--max-steps", type=int, default=30)
     p_run.add_argument("--trace", type=Path, help="write one JSON line per tool call to this file")
+    p_run.add_argument("--mcp-config", type=Path, help='JSON file with "mcpServers" whose tools the agent may use')
     args = parser.parse_args(argv)
 
     _load_dotenv(Path.cwd() / ".env")
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8", errors="replace")
     system_prompt = args.system_prompt.read_text(encoding="utf-8")
-    status = asyncio.run(run(args.repo, args.task, system_prompt, args.max_steps, args.trace))
+    try:
+        status = asyncio.run(run(args.repo, args.task, system_prompt, args.max_steps, args.trace, args.mcp_config))
+    except (McpError, ToolRegistrationError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
     return 0 if status == RunStatus.DONE else 1
 
 

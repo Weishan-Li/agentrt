@@ -1,5 +1,6 @@
 from agentrt.tools.basic import make_basic_tools
 from agentrt.tools.executor import ToolExecutor
+from agentrt.tools.mcp_tools import McpConfig, McpError, McpServerConfig, connect_mcp_servers
 from agentrt.tools.registry import (
     RetryPolicy,
     Risk,
@@ -13,6 +14,9 @@ from agentrt.tools.registry import (
 from agentrt.tools.workspace import Workspace, WorkspaceError
 
 __all__ = [
+    "McpConfig",
+    "McpError",
+    "McpServerConfig",
     "RetryPolicy",
     "Risk",
     "ToolArgs",
@@ -24,5 +28,6 @@ __all__ = [
     "ToolUnavailable",
     "Workspace",
     "WorkspaceError",
+    "connect_mcp_servers",
     "make_basic_tools",
 ]
