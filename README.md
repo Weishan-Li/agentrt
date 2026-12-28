@@ -2,7 +2,7 @@
 
 在 LangGraph 之上自研的可复用 Agent Runtime（harness 层）。编排交给 LangGraph，工具、上下文、记忆、权限、校验、运行时控制、可观测七个模块自研，每个模块可单独开关，用消融实验量化各自的贡献。
 
-当前进度：**M0 代码完成，待真实模型验收；M1 进行中**（工具层和 MCP 接入已完成，剩 Docker 沙箱）。
+当前进度：**M1 工具层 + 沙箱 + MCP 已完成**。M0 只差迷你评测集。
 
 ## 目前包含什么
 
@@ -13,15 +13,15 @@
 | 上下文组装 | `agentrt/context/assembler.py` | 固定顺序：系统区 → 任务区 → 工作区 |
 | 工具注册中心 | `agentrt/tools/registry.py` | 声明参数 Schema、风险等级、幂等性、超时、重试、降级和可见角色；声明有误在启动时报错 |
 | 工具执行器 | `agentrt/tools/executor.py` | 参数校验、只读调用并行、超时、只对幂等工具重试、降级；超过 20 KB 的输出存到 `.agentrt/`，只回摘要和路径 |
-| 内置工具 | `agentrt/tools/basic.py` | `read_file`、`list_dir`、`grep`、`edit_file`、`run_command`；路径限定在仓库内，命令超时会杀掉整个进程树，子进程拿不到 API 密钥 |
+| 内置工具 | `agentrt/tools/basic.py` | `read_file`、`list_dir`、`grep`、`edit_file`、`run_command`；文件工具的路径限定在仓库内，`.git` 只读；`run_command` 交给沙箱执行 |
 | MCP 接入 | `agentrt/tools/mcp_tools.py` | 外部 MCP Server 的工具注册进同一个注册中心，校验、超时、重试、追踪一视同仁 |
 | 调用追踪 | `agentrt/observability/tool_trace.py` | 每次工具调用记录参数摘要、耗时、状态、重试次数、是否降级、调用者；`--trace FILE` 导出 JSONL |
 | 用量与费用 | `agentrt/observability/usage.py` | 每次模型调用记录输入（含缓存命中）、输出（含思考）Token 和费用，按调用时刻区分 DeepSeek 高峰/空闲价；其他模型用 `AGENTRT_PRICE_*` 环境变量配置价格 |
+| 沙箱 | `agentrt/sandbox/` | 每次运行一个 Docker 容器，模型的命令只在里面执行：默认断网，限制内存、CPU 和进程数，非 root 且无特权，超时会杀掉容器里的所有相关进程 |
 | 命令行 | `agentrt/cli.py` | `agentrt run --repo ... --task ...`，每轮和结束时打印用量与费用 |
 | 示范 Agent | `examples/coding_agent/` | 编程 Agent 的系统提示词 |
 | 演示仓库 | `examples/buggy_repo/` | 一个带 bug 的小仓库 |
 
-`run_command` 目前仍直接在本机执行，路径限制管不到命令本身，只在可信的仓库上运行；接下来会移进 Docker 沙箱。
 
 ## 快速开始
 
@@ -31,12 +31,25 @@ python -m venv .venv
 .venv\Scripts\python -m pytest -q
 ```
 
-真实运行要先配模型：把 `.env.example` 复制成 `.env`，填入接口地址、密钥和模型名。然后在演示仓库的副本上跑（Agent 会改文件，不要直接对 `examples/buggy_repo` 跑）：
+真实运行需要启动 Docker，并先配模型：把 `.env.example` 复制成 `.env`，填入接口地址、密钥和模型名。然后在演示仓库的副本上跑（Agent 会改文件，不要直接对 `examples/buggy_repo` 跑）：
 
 ```powershell
 Copy-Item -Recurse examples\buggy_repo $env:TEMP\buggy_repo
-.venv\Scripts\agentrt run --repo $env:TEMP\buggy_repo --task "test_calc.py 里的测试失败了，修好 calc.py"
+.venv\Scripts\agentrt run --repo $env:TEMP\buggy_repo --task "test_calc.py 里的测试失败了，修好 calc.py" --setup "pip install -q pytest"
 ```
+
+## 沙箱
+
+模型执行的命令只在容器里跑，仓库目录挂载在 `/workspace`。容器默认没有网络，依赖通过 `--setup` 提前安装：这条命令由你指定，在 Agent 启动前执行，期间只能经代理访问白名单里的主机，执行完网络就被移除。
+
+| 参数 | 说明 |
+| --- | --- |
+| `--image` | 使用的镜像，默认 `python:3.12-slim`。需要系统软件包时请自己做镜像 |
+| `--setup` | 安装依赖的命令，例如 `"pip install -q -r requirements.txt"` |
+| `--allow-host` | 安装阶段允许访问的 HTTPS 主机，可重复；默认 `pypi.org` 和 `files.pythonhosted.org` |
+| `--no-sandbox` | 不用容器，直接在本机执行命令，只用于可信场景 |
+
+沙箱管的是 `run_command`。文件工具在本机进程里执行，靠路径检查限定在仓库内；MCP Server 也在沙箱之外运行，只接入你信任的。Agent 改过的代码在你自己的机器上运行之前，请先看一遍 diff。
 
 ## 接入 MCP Server
 
@@ -69,8 +82,8 @@ Copy-Item -Recurse examples\buggy_repo $env:TEMP\buggy_repo
 
 ## 里程碑
 
-- [ ] M0 骨架（代码完成，待真实模型验收）
-- [ ] M1 工具层 + 沙箱 + MCP
+- [ ] M0 骨架（真实模型已跑通，待迷你评测集）
+- [x] M1 工具层 + 沙箱 + MCP
 - [ ] M2 上下文 + 校验
 - [ ] M3 运行时控制
 - [ ] M4 权限

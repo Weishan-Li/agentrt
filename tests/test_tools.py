@@ -6,6 +6,7 @@ import time
 
 import pytest
 
+from agentrt.sandbox import HostRunner
 from agentrt.tools import ToolExecutor, Workspace, make_basic_tools
 from conftest import tool_call
 
@@ -14,7 +15,7 @@ from conftest import tool_call
 def use(buggy_repo):
     """Call one built-in tool the way the graph does; returns (message, trace)."""
     ws = Workspace(buggy_repo)
-    executor = ToolExecutor(make_basic_tools(ws, command_timeout=3), ws)
+    executor = ToolExecutor(make_basic_tools(ws, HostRunner(ws.root), command_timeout=3), ws)
 
     async def call(name, **args):
         [message], [trace] = await executor.execute(tool_call(name, "c1", **args))
@@ -84,6 +85,13 @@ async def test_edit_requires_unique_match(use, buggy_repo):
     message, _ = await use("edit_file", path="calc.py", old_str="(len(numbers) + 1)", new_str="len(numbers)")
     assert message.content == "edited calc.py"
     assert "/ len(numbers)" in (buggy_repo / "calc.py").read_text()
+
+
+async def test_git_directory_cannot_be_edited(use, buggy_repo):
+    (buggy_repo / ".git").mkdir()
+    (buggy_repo / ".git" / "config").write_text("[core]\n")
+    message, trace = await use("edit_file", path=".git/config", old_str="[core]", new_str="[core]\n\tfsmonitor = x")
+    assert trace.status == "rejected" and "read-only" in message.content
 
 
 @pytest.mark.parametrize("newline", [b"\n", b"\r\n"])

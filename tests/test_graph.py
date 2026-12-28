@@ -5,6 +5,7 @@ import sys
 from langchain_core.messages import AIMessage, HumanMessage, SystemMessage, ToolMessage
 
 from agentrt.runtime import RunStatus, build_graph
+from agentrt.sandbox import HostRunner
 from agentrt.tools import ToolExecutor, Workspace, make_basic_tools
 from conftest import ScriptedChatModel, tool_call
 
@@ -13,7 +14,8 @@ PYTEST = f'"{sys.executable}" -m pytest -q -p no:cacheprovider'
 
 async def run(model, repo, max_steps=10):
     ws = Workspace(repo)
-    graph = build_graph(model, ToolExecutor(make_basic_tools(ws), ws), "SYSTEM", max_steps=max_steps)
+    tools = ToolExecutor(make_basic_tools(ws, HostRunner(ws.root)), ws)
+    graph = build_graph(model, tools, "SYSTEM", max_steps=max_steps)
     return await graph.ainvoke({"task": "fix average", "messages": [], "step": 0})
 
 

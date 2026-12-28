@@ -111,14 +111,15 @@ class ToolRegistry:
         fallback: ToolFn | None = None,
         roles: Iterable[str] | None = None,
         name: str | None = None,
+        description: str | None = None,
     ) -> Callable[[ToolFn], ToolFn]:
-        """Register an async function as a tool; its docstring is the description."""
+        """Register an async function as a tool; its docstring is the description unless one is given."""
 
         def register(fn: ToolFn) -> ToolFn:
             self.register(
                 ToolSpec(
                     name=name or fn.__name__,
-                    description=inspect.getdoc(fn) or "",
+                    description=description or inspect.getdoc(fn) or "",
                     args_schema=args,
                     fn=fn,
                     risk=risk,

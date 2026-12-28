@@ -177,7 +177,7 @@ class ToolExecutor:
         try:
             self._workspace.write_artifact(rel_path, content)
             where = f"full output saved to {rel_path}; use read_file with start_line/end_line or grep on it"
-        except OSError as exc:
+        except (OSError, ToolError) as exc:
             rel_path, where = None, f"full output could not be saved: {exc}"
         omitted = f"... [{size:,} bytes in total, middle omitted; {where}] ..."
         return f"{head}\n{omitted}\n{tail}", rel_path
