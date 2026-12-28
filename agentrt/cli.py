@@ -4,16 +4,17 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import getpass
 import os
 import sys
 from pathlib import Path
 
-from langchain_core.messages import AIMessage, ToolMessage
+from langchain_core.messages import AIMessage
 
 from agentrt.models import ModelConfig, build_chat_model
-from agentrt.observability import Pricing, Usage, pricing_for
+from agentrt.observability import Pricing, ToolTrace, Usage, pricing_for
 from agentrt.runtime import RunStatus, build_graph
-from agentrt.tools import Workspace, make_basic_tools
+from agentrt.tools import ToolExecutor, Workspace, make_basic_tools
 
 DEFAULT_PROMPT = Path(__file__).resolve().parents[1] / "examples" / "coding_agent" / "system_prompt.md"
 
@@ -44,14 +45,31 @@ def _format_usage(u: Usage, pricing: Pricing | None) -> str:
     return text
 
 
-async def run(repo: Path, task: str, system_prompt: str, max_steps: int) -> RunStatus:
+def _format_trace(t: ToolTrace) -> str:
+    text = f"{t.tool} {t.status} {t.duration_s:.2f}s"
+    if t.retries:
+        text += f" retries={t.retries}"
+    if t.fallback_used:
+        text += " fallback"
+    if t.offloaded_to:
+        text += f" saved={t.offloaded_to}"
+    return text
+
+
+async def run(
+    repo: Path, task: str, system_prompt: str, max_steps: int, trace_file: Path | None = None
+) -> RunStatus:
     config = ModelConfig.from_env()
     pricing = pricing_for(config.model)
-    tools = make_basic_tools(Workspace(repo))
+    workspace = Workspace(repo)
+    tools = ToolExecutor(make_basic_tools(workspace), workspace, caller=getpass.getuser())
     graph = build_graph(build_chat_model(config), tools, system_prompt, max_steps=max_steps, pricing=pricing)
 
     final: dict = {}
     total = Usage()
+    traces: list[ToolTrace] = []
+    if trace_file is not None:
+        trace_file.write_text("", encoding="utf-8")
     async for update in graph.astream(
         {"task": task, "messages": [], "step": 0},
         config={"recursion_limit": max_steps * 5 + 10},
@@ -59,21 +77,30 @@ async def run(repo: Path, task: str, system_prompt: str, max_steps: int) -> RunS
     ):
         for node, delta in update.items():
             delta = delta or {}
-            final.update({k: v for k, v in delta.items() if k not in ("messages", "usage")})
+            final.update({k: v for k, v in delta.items() if k not in ("messages", "usage", "tool_traces")})
             if "usage" in delta:
                 total = total + delta["usage"]
                 print(f"[model] {_format_usage(delta['usage'], pricing)}")
+            for msg, trace in zip(delta.get("messages", []), delta.get("tool_traces", [])):
+                print(f"[tool] {_format_trace(trace)}: {_preview(str(msg.content))}")
+                traces.append(trace)
+                if trace_file is not None:
+                    with trace_file.open("a", encoding="utf-8") as f:
+                        f.write(trace.to_json() + "\n")
             for msg in delta.get("messages", []):
                 if isinstance(msg, AIMessage):
                     for call in msg.tool_calls:
                         print(f"[call] {call['name']} {call['args']}")
                     if not msg.tool_calls and msg.content:
                         print(f"[agent] {msg.content}")
-                elif isinstance(msg, ToolMessage):
-                    print(f"[{msg.status}] {_preview(str(msg.content))}")
     status = final.get("status", RunStatus.RUNNING)
     print(f"\nstatus={status} steps={final.get('step', 0)} model={config.model}")
     print(f"usage: {total.calls} calls, {_format_usage(total, pricing)}")
+    failed = sum(t.status != "success" for t in traces)
+    print(
+        f"tools: {len(traces)} calls, {failed} failed, {sum(t.retries for t in traces)} retries, "
+        f"{sum(t.fallback_used for t in traces)} fallbacks"
+    )
     if pricing is None:
         print("cost: unknown model price; set AGENTRT_PRICE_INPUT_HIT / _INPUT_MISS / _OUTPUT (per 1M tokens)")
     return status
@@ -87,13 +114,14 @@ def main(argv: list[str] | None = None) -> int:
     p_run.add_argument("--task", required=True, help="task description")
     p_run.add_argument("--system-prompt", type=Path, default=DEFAULT_PROMPT)
     p_run.add_argument("--max-steps", type=int, default=30)
+    p_run.add_argument("--trace", type=Path, help="write one JSON line per tool call to this file")
     args = parser.parse_args(argv)
 
     _load_dotenv(Path.cwd() / ".env")
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8", errors="replace")
     system_prompt = args.system_prompt.read_text(encoding="utf-8")
-    status = asyncio.run(run(args.repo, args.task, system_prompt, args.max_steps))
+    status = asyncio.run(run(args.repo, args.task, system_prompt, args.max_steps, args.trace))
     return 0 if status == RunStatus.DONE else 1
 
 

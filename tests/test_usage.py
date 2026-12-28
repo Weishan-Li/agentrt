@@ -8,7 +8,7 @@ from langchain_core.messages import AIMessage
 from agentrt.observability import Pricing, Usage, pricing_for, usage_from_message
 from agentrt.observability.usage import BEIJING
 from agentrt.runtime import build_graph
-from agentrt.tools import Workspace, make_basic_tools
+from agentrt.tools import ToolExecutor, Workspace, make_basic_tools
 from conftest import ScriptedChatModel
 
 FLASH = pricing_for("deepseek-flash")
@@ -96,7 +96,8 @@ async def test_graph_sums_usage_over_calls(buggy_repo):
             deepseek_reply(1500, 1000, 20),
         ]
     )
-    graph = build_graph(model, make_basic_tools(Workspace(buggy_repo)), "SYSTEM", pricing=FLASH)
+    ws = Workspace(buggy_repo)
+    graph = build_graph(model, ToolExecutor(make_basic_tools(ws), ws), "SYSTEM", pricing=FLASH)
     state = await graph.ainvoke({"task": "t", "messages": [], "step": 0})
 
     u: Usage = state["usage"]

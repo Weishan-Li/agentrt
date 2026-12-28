@@ -5,14 +5,15 @@ import sys
 from langchain_core.messages import AIMessage, HumanMessage, SystemMessage, ToolMessage
 
 from agentrt.runtime import RunStatus, build_graph
-from agentrt.tools import Workspace, make_basic_tools
+from agentrt.tools import ToolExecutor, Workspace, make_basic_tools
 from conftest import ScriptedChatModel, tool_call
 
 PYTEST = f'"{sys.executable}" -m pytest -q -p no:cacheprovider'
 
 
 async def run(model, repo, max_steps=10):
-    graph = build_graph(model, make_basic_tools(Workspace(repo)), "SYSTEM", max_steps=max_steps)
+    ws = Workspace(repo)
+    graph = build_graph(model, ToolExecutor(make_basic_tools(ws), ws), "SYSTEM", max_steps=max_steps)
     return await graph.ainvoke({"task": "fix average", "messages": [], "step": 0})
 
 
@@ -32,6 +33,7 @@ async def test_agent_fixes_bug_end_to_end(buggy_repo):
     tool_results = [m for m in state["messages"] if isinstance(m, ToolMessage)]
     assert [m.status for m in tool_results] == ["success"] * 3
     assert tool_results[-1].content.startswith("exit_code: 0")
+    assert [t.tool for t in state["tool_traces"]] == ["read_file", "edit_file", "run_command"]
 
 
 async def test_context_order_is_system_task_history(buggy_repo):
@@ -68,3 +70,18 @@ async def test_step_limit_stops_the_loop(buggy_repo):
 
     assert state["status"] == RunStatus.STEP_LIMIT
     assert state["step"] == 3
+
+
+async def test_malformed_tool_call_does_not_end_the_run(buggy_repo):
+    bad = {"name": "read_file", "args": '{"path": ', "id": "c1", "error": None, "type": "invalid_tool_call"}
+    model = ScriptedChatModel(
+        replies=[
+            AIMessage(content="", invalid_tool_calls=[bad]),
+            tool_call("read_file", "c2", path="calc.py"),
+            AIMessage(content="done"),
+        ]
+    )
+    state = await run(model, buggy_repo)
+
+    assert [t.status for t in state["tool_traces"]] == ["invalid_args", "success"]
+    assert state["status"] == RunStatus.DONE
