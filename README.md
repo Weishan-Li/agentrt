@@ -9,7 +9,7 @@
 | 部分 | 位置 | 说明 |
 | --- | --- | --- |
 | 主图 | `agentrt/runtime/graph.py` | 上下文组装 → 模型调用 → 工具执行 → 终止判断，步数上限 |
-| 模型适配 | `agentrt/models.py` | 任意 OpenAI 兼容接口，温度默认 0 |
+| 模型适配 | `agentrt/models.py` | 任意 OpenAI 兼容接口，温度默认 0；`AGENTRT_THINKING` 开关思考模式，并在后续请求中回传思考内容（DeepSeek 用工具时的要求） |
 | 上下文组装 | `agentrt/context/assembler.py` | 固定顺序：系统区 → 任务区 → 工作区 |
 | 工具注册中心 | `agentrt/tools/registry.py` | 声明参数 Schema、风险等级、幂等性、超时、重试、降级和可见角色；声明有误在启动时报错 |
 | 工具执行器 | `agentrt/tools/executor.py` | 参数校验、只读调用并行、超时、只对幂等工具重试、降级；超过 20 KB 的输出存到 `.agentrt/`，只回摘要和路径 |
@@ -82,11 +82,11 @@ Copy-Item -Recurse examples\buggy_repo $env:TEMP\buggy_repo
 
 ## 评测
 
-[`evals/swebench/`](evals/swebench/README.md) 用 5 道 SWE-bench Lite 题目和官方判分工具检查每个版本。2026-12-28 用 `deepseek-flash` 解决 4/5，共 0.31 元。样本很小，只用于版本之间的对比。
+[`evals/swebench/`](evals/swebench/README.md) 用 5 道 SWE-bench Lite 题目和官方判分工具检查每个版本。2026-12-28 用 `deepseek-flash`（开启思考）跑了两轮，分别解决 4/5 和 3/5，费用 0.31 和 0.24 元。样本很小，只用于版本之间的对比。
 
 ## 里程碑
 
-- [ ] M0 骨架（迷你评测集已跑通，待思考模式测试）
+- [x] M0 骨架
 - [x] M1 工具层 + 沙箱 + MCP
 - [ ] M2 上下文 + 校验
 - [ ] M3 运行时控制
