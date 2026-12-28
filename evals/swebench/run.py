@@ -290,7 +290,7 @@ def main() -> int:
     model = config.model if config else "gold"
     thinking = config.thinking if config else None
     run_id = f"{datetime.now():%Y%m%d-%H%M%S}"
-    folder = RUNS / f"{run_id}-{model.replace('/', '_')}" + (f"-thinking-{thinking}" if thinking else "")
+    folder = RUNS / (f"{run_id}-{model.replace('/', '_')}" + (f"-thinking-{thinking}" if thinking else ""))
     folder.mkdir(parents=True)
     print(f"{len(tasks)} tasks, model={model}, thinking={thinking or 'provider default'}, logs in {folder}")
 
