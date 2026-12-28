@@ -16,6 +16,8 @@ from typing import Any
 
 from pydantic import BaseModel, ConfigDict
 
+from agentrt.tools.schema import ArgsSchema, check_schema, to_json_schema
+
 ToolFn = Callable[..., Awaitable[str]]
 
 _NAME = re.compile(r"[a-zA-Z0-9_-]{1,64}")  # what OpenAI-compatible APIs accept
@@ -63,11 +65,15 @@ NO_RETRY = RetryPolicy(max_attempts=1)
 DEFAULT_RETRY = RetryPolicy(max_attempts=3)
 
 
+def default_retry(idempotent: bool) -> RetryPolicy:
+    return DEFAULT_RETRY if idempotent else NO_RETRY
+
+
 @dataclass(frozen=True)
 class ToolSpec:
     name: str
     description: str
-    args_schema: type[BaseModel]
+    args_schema: ArgsSchema
     fn: ToolFn
     risk: Risk
     idempotent: bool
@@ -85,7 +91,7 @@ class ToolSpec:
             "function": {
                 "name": self.name,
                 "description": self.description,
-                "parameters": self.args_schema.model_json_schema(),
+                "parameters": to_json_schema(self.args_schema),
             },
         }
 
@@ -118,7 +124,7 @@ class ToolRegistry:
                     risk=risk,
                     idempotent=idempotent,
                     timeout=timeout,
-                    retry=retry or (DEFAULT_RETRY if idempotent else NO_RETRY),
+                    retry=retry or default_retry(idempotent),
                     fallback=fallback,
                     roles=None if roles is None else frozenset(roles),
                 )
@@ -137,8 +143,8 @@ class ToolRegistry:
             fail("already registered")
         if not spec.description.strip():
             fail("missing description (docstring)")
-        if not (isinstance(spec.args_schema, type) and issubclass(spec.args_schema, BaseModel)):
-            fail("args schema must be a Pydantic model class")
+        if problem := check_schema(spec.args_schema):
+            fail(problem)
         if spec.timeout <= 0:
             fail("timeout must be positive")
         if spec.retry.max_attempts < 1:
@@ -148,6 +154,8 @@ class ToolRegistry:
         for fn in filter(None, (spec.fn, spec.fallback)):
             if not inspect.iscoroutinefunction(fn):
                 fail(f"{fn.__name__} must be an async function")
+            if isinstance(spec.args_schema, dict):
+                continue  # external tools take whatever their JSON Schema allows
             if set(inspect.signature(fn).parameters) != set(spec.args_schema.model_fields):
                 fail(f"parameters of {fn.__name__} do not match the args schema")
         self._specs[spec.name] = spec

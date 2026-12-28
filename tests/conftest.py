@@ -34,7 +34,7 @@ class ScriptedChatModel(BaseChatModel):
         return ChatResult(generations=[ChatGeneration(message=reply)])
 
 
-def tool_call(name: str, call_id: str, **args: Any) -> AIMessage:
+def tool_call(name: str, call_id: str, /, **args: Any) -> AIMessage:
     return AIMessage(content="", tool_calls=[{"name": name, "args": args, "id": call_id}])
 
 

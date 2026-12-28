@@ -1,0 +1,11 @@
+{
+  "mcpServers": {
+    "git": {
+      "command": "python",
+      "args": ["-P", "-m", "mcp_server_git", "--repository", "${WORKSPACE}"],
+      "cwd": "${WORKSPACE}",
+      "tools": ["git_log", "git_show", "git_diff_unstaged"],
+      "trustAnnotations": true
+    }
+  }
+}

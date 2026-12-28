@@ -17,10 +17,10 @@ from pathlib import Path
 from typing import Any
 
 from langchain_core.messages import AIMessage, ToolMessage
-from pydantic import ValidationError
 
 from agentrt.observability import ToolStatus, ToolTrace, summarize_args
 from agentrt.tools.registry import Risk, ToolError, ToolFn, ToolRegistry, ToolSpec, ToolUnavailable
+from agentrt.tools.schema import InvalidArguments, parse_args
 from agentrt.tools.workspace import ARTIFACT_DIR, Workspace
 
 MAX_OUTPUT_BYTES = 20 * 1024
@@ -94,10 +94,9 @@ class ToolExecutor:
             available = ", ".join(self._specs) or "none"
             return _Outcome(ToolStatus.UNKNOWN_TOOL, f"unknown tool: {name}. Available tools: {available}")
         try:
-            parsed = spec.args_schema.model_validate(args)
-        except ValidationError as exc:
-            return _Outcome(ToolStatus.INVALID_ARGS, _describe_validation_error(exc))
-        kwargs = {field: getattr(parsed, field) for field in spec.args_schema.model_fields}
+            kwargs = parse_args(spec.args_schema, args)
+        except InvalidArguments as exc:
+            return _Outcome(ToolStatus.INVALID_ARGS, f"invalid arguments, the tool was not run:\n{exc}")
 
         outcome = await self._attempts(spec, kwargs)
         if outcome.status in (ToolStatus.TIMEOUT, ToolStatus.ERROR) and spec.fallback is not None:
@@ -187,10 +186,3 @@ class ToolExecutor:
 def _now() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="milliseconds")
 
-
-def _describe_validation_error(exc: ValidationError) -> str:
-    lines = [
-        f"- {'.'.join(str(part) for part in err['loc']) or '(arguments)'}: {err['msg']}"
-        for err in exc.errors(include_url=False)
-    ]
-    return "invalid arguments, the tool was not run:\n" + "\n".join(lines)
