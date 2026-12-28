@@ -288,11 +288,11 @@ def main() -> int:
     names = [task["instance_id"] for task in tasks]
     config = None if args.gold else ModelConfig.from_env()
     model = config.model if config else "gold"
-    thinking = config.thinking if config else None
+    label = model.replace("/", "_") + (f"-thinking-{config.thinking}" if config and config.thinking else "")
     run_id = f"{datetime.now():%Y%m%d-%H%M%S}"
-    folder = RUNS / (f"{run_id}-{model.replace('/', '_')}" + (f"-thinking-{thinking}" if thinking else ""))
+    folder = RUNS / f"{run_id}-{label}"
     folder.mkdir(parents=True)
-    print(f"{len(tasks)} tasks, model={model}, thinking={thinking or 'provider default'}, logs in {folder}")
+    print(f"{len(tasks)} tasks, {label}, logs in {folder}")
 
     if args.gold:
         resolved = set(judge(mini, names, folder, run_id, args.concurrency, None)["resolved_ids"])
@@ -302,7 +302,7 @@ def main() -> int:
 
     records = asyncio.run(solve_all(tasks, folder, args.max_steps, args.concurrency, args.keep_repos))
     # Saved before judging, so a harness failure does not lose the paid part.
-    _save(folder, model, thinking, args.max_steps, mini, records)
+    _save(folder, config, args.max_steps, mini, records)
     predictions = [
         {"instance_id": r["task"], "model_name_or_path": f"agentrt-{model}", "model_patch": r["patch"]} for r in records
     ]
@@ -311,18 +311,20 @@ def main() -> int:
         record["resolved"] = record["task"] in report["resolved_ids"]
         if record["task"] in report.get("error_ids", []):
             record["judge_error"] = True
-    _save(folder, model, thinking, args.max_steps, mini, records)
+    _save(folder, config, args.max_steps, mini, records)
     print("\n" + format_table(records))
     return 0
 
 
-def _save(folder: Path, model: str, thinking: str | None, max_steps: int, mini: dict, records: list[dict]) -> None:
+def _save(folder: Path, config: ModelConfig, max_steps: int, mini: dict, records: list[dict]) -> None:
     commit = subprocess.run(
         ["git", "describe", "--always", "--dirty"], cwd=HERE, capture_output=True, text=True
     ).stdout.strip()
     summary = {
-        "date": f"{datetime.now():%Y-%m-%d}", "commit": commit, "model": model,
-        "thinking": thinking or "provider default", "max_steps": max_steps, "dataset": mini["dataset"], "results": records,
+        "date": f"{datetime.now():%Y-%m-%d}", "commit": commit, "model": config.model,
+        "thinking": config.thinking or "provider default", "temperature": config.temperature,
+        "max_steps": max_steps,
+        "dataset": mini["dataset"], "results": records,
     }
     text = json.dumps(summary, indent=2, ensure_ascii=False) + "\n"
     (folder / "summary.json").write_text(text, encoding="utf-8", newline="\n")
