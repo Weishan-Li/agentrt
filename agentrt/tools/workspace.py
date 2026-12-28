@@ -38,11 +38,11 @@ class Workspace:
         return path
 
     def write_artifact(self, rel_path: str, content: str) -> None:
-        base = self.root / ARTIFACT_DIR
+        base = self.resolve(ARTIFACT_DIR)  # the agent could have replaced it with a link to elsewhere
         base.mkdir(exist_ok=True)
-        ignore = base / ".gitignore"
+        ignore = self.resolve(f"{ARTIFACT_DIR}/.gitignore")
         if not ignore.exists():
             ignore.write_text("*\n", encoding="utf-8")  # keeps the directory out of the agent's diff
-        path = self.root / rel_path
+        path = self.resolve(rel_path)
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(content, encoding="utf-8", errors="replace", newline="\n")

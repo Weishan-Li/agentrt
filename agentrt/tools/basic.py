@@ -1,6 +1,7 @@
 """Built-in tools for working in a repository.
 
-run_command still runs on the host; the Docker sandbox replaces that later in M1.
+The file tools run in this process and are confined to the workspace; run_command
+hands the command to a CommandRunner, normally the Docker sandbox.
 """
 
 from __future__ import annotations
@@ -13,6 +14,8 @@ from pathlib import Path
 
 from pydantic import Field, model_validator
 
+from agentrt.sandbox.process import child_env, communicate
+from agentrt.sandbox.runner import CommandRunner
 from agentrt.tools.registry import Risk, ToolArgs, ToolRegistry, ToolUnavailable
 from agentrt.tools.workspace import ARTIFACT_DIR, Workspace, WorkspaceError
 
@@ -52,7 +55,7 @@ class RunCommandArgs(ToolArgs):
     command: str = Field(min_length=1, pattern=r"\S", description="Shell command, run from the repository root")
 
 
-def make_basic_tools(ws: Workspace, command_timeout: float = 120.0) -> ToolRegistry:
+def make_basic_tools(ws: Workspace, runner: CommandRunner, command_timeout: float = 120.0) -> ToolRegistry:
     registry = ToolRegistry()
 
     @registry.tool(args=ReadFileArgs, risk=Risk.READ_ONLY, idempotent=True)
@@ -107,12 +110,12 @@ def make_basic_tools(ws: Workspace, command_timeout: float = 120.0) -> ToolRegis
             "--line-number", "--no-column", "--no-heading", "--no-color",
             "-e", pattern, "--", f":(literal){rel.as_posix()}", *excludes,
             cwd=ws.root,
-            env=_child_env(),
+            env=child_env(),
             stdin=asyncio.subprocess.DEVNULL,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
         )
-        out, err = await _communicate(proc)
+        out, err = await communicate(proc)
         if proc.returncode == 1 and not err:
             return "(no matches)"
         if proc.returncode != 0:
@@ -123,6 +126,8 @@ def make_basic_tools(ws: Workspace, command_timeout: float = 120.0) -> ToolRegis
     async def edit_file(path: str, old_str: str, new_str: str) -> str:
         """Replace one exact occurrence of old_str with new_str in a file."""
         file = ws.file(path)
+        if ".git" in (part.lower() for part in file.relative_to(ws.root).parts):
+            raise WorkspaceError("files under .git are read-only")  # git runs hooks and config from there
         try:
             text = file.read_bytes().decode("utf-8")
         except UnicodeDecodeError as exc:
@@ -141,20 +146,16 @@ def make_basic_tools(ws: Workspace, command_timeout: float = 120.0) -> ToolRegis
         file.write_bytes((text.replace("\n", "\r\n") if crlf else text).encode("utf-8"))
         return f"edited {path}"
 
-    @registry.tool(args=RunCommandArgs, risk=Risk.DANGEROUS, idempotent=False, timeout=command_timeout)
+    @registry.tool(
+        args=RunCommandArgs,
+        risk=Risk.DANGEROUS,
+        idempotent=False,
+        timeout=command_timeout,
+        description=f"Run a shell command (e.g. the test suite) and return exit code and output. {runner.description}",
+    )
     async def run_command(command: str) -> str:
-        """Run a shell command (e.g. the test suite) and return exit code and output."""
-        proc = await asyncio.create_subprocess_shell(
-            command,
-            cwd=ws.root,
-            env=_child_env(),
-            stdin=asyncio.subprocess.DEVNULL,  # an interactive prompt fails at once instead of hanging
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.STDOUT,
-            start_new_session=(os.name != "nt"),  # own process group, so the whole tree can be killed
-        )
-        out, _ = await _communicate(proc, own_group=True)
-        return f"exit_code: {proc.returncode}\n{out.decode('utf-8', errors='replace')}"
+        code, out = await runner.run(command)
+        return f"exit_code: {code}\n{out.decode('utf-8', errors='replace')}"
 
     return registry
 
@@ -171,43 +172,6 @@ def _compile(pattern: str) -> re.Pattern[str]:
         return re.compile(pattern)
     except re.error as exc:
         raise WorkspaceError(f"invalid regular expression: {exc}") from exc
-
-
-def _child_env() -> dict[str, str]:
-    """Environment for subprocesses, without the runtime's own settings (they include the API key)."""
-    env = {k: v for k, v in os.environ.items() if not k.upper().startswith("AGENTRT_")}
-    return {**env, "PYTHONUTF8": "1", "PYTHONIOENCODING": "utf-8"}
-
-
-async def _communicate(proc: asyncio.subprocess.Process, own_group: bool = False) -> tuple[bytes, bytes]:
-    """proc.communicate() that leaves no process behind on timeout or cancellation."""
-    try:
-        return await proc.communicate()
-    except asyncio.CancelledError:
-        await _kill_tree(proc, own_group)
-        raise
-
-
-async def _kill_tree(proc: asyncio.subprocess.Process, own_group: bool) -> None:
-    """Kill a process and everything it started; killing only a shell leaves
-    grandchildren running and holding the output pipe open."""
-    if os.name == "nt":
-        killer = await asyncio.create_subprocess_exec(
-            "taskkill", "/F", "/T", "/PID", str(proc.pid),
-            stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL,
-        )
-        await killer.wait()
-    else:
-        import signal
-
-        try:
-            if own_group:
-                os.killpg(proc.pid, signal.SIGKILL)
-            else:
-                proc.kill()
-        except ProcessLookupError:
-            pass
-    await proc.wait()
 
 
 def _search_files(ws: Workspace, regex: re.Pattern[str], target: Path) -> str:

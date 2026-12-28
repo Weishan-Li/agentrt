@@ -8,6 +8,7 @@ import time
 import pytest
 from langchain_core.messages import AIMessage
 
+from agentrt.sandbox import HostRunner
 from agentrt.tools import (
     RetryPolicy,
     Risk,
@@ -77,7 +78,7 @@ INVALID = [
 @pytest.mark.parametrize(("name", "args", "field"), INVALID)
 async def test_invalid_arguments_name_the_field(buggy_repo, name, args, field):
     ws = Workspace(buggy_repo)
-    [message], [trace] = await ToolExecutor(make_basic_tools(ws), ws).execute(calls((name, args)))
+    [message], [trace] = await ToolExecutor(make_basic_tools(ws, HostRunner(ws.root)), ws).execute(calls((name, args)))
     assert trace.status == "invalid_args" and message.status == "error"
     assert field in message.content and "the tool was not run" in message.content
 
@@ -304,5 +305,5 @@ async def test_every_call_is_traced(harness):
 
 async def test_long_arguments_are_summarised(buggy_repo):
     ws = Workspace(buggy_repo)
-    _, [trace] = await ToolExecutor(make_basic_tools(ws), ws).execute(tool_call("read_file", "c1", path="p" * 5_000))
+    _, [trace] = await ToolExecutor(make_basic_tools(ws, HostRunner(ws.root)), ws).execute(tool_call("read_file", "c1", path="p" * 5_000))
     assert len(trace.args_summary) < 250

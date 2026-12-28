@@ -8,6 +8,7 @@ from langchain_core.messages import AIMessage
 from agentrt.observability import Pricing, Usage, pricing_for, usage_from_message
 from agentrt.observability.usage import BEIJING
 from agentrt.runtime import build_graph
+from agentrt.sandbox import HostRunner
 from agentrt.tools import ToolExecutor, Workspace, make_basic_tools
 from conftest import ScriptedChatModel
 
@@ -97,7 +98,8 @@ async def test_graph_sums_usage_over_calls(buggy_repo):
         ]
     )
     ws = Workspace(buggy_repo)
-    graph = build_graph(model, ToolExecutor(make_basic_tools(ws), ws), "SYSTEM", pricing=FLASH)
+    tools = ToolExecutor(make_basic_tools(ws, HostRunner(ws.root)), ws)
+    graph = build_graph(model, tools, "SYSTEM", pricing=FLASH)
     state = await graph.ainvoke({"task": "t", "messages": [], "step": 0})
 
     u: Usage = state["usage"]

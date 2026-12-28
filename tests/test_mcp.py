@@ -10,6 +10,7 @@ from pathlib import Path
 
 import pytest
 
+from agentrt.sandbox import HostRunner
 from agentrt.tools import (
     McpConfig,
     McpError,
@@ -155,7 +156,7 @@ async def test_real_external_server_next_to_built_in_tools(buggy_repo):
     file.write_text(json.dumps({"mcpServers": {"git": config}}))
 
     ws = Workspace(buggy_repo)
-    registry = make_basic_tools(ws)
+    registry = make_basic_tools(ws, HostRunner(ws.root))
     async with connect_mcp_servers(registry, McpConfig.load(file).mcp_servers, ws.root):
         executor = ToolExecutor(registry, ws)
         names = [s["function"]["name"] for s in executor.schemas()]

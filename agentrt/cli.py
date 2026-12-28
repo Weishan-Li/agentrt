@@ -7,6 +7,7 @@ import asyncio
 import getpass
 import os
 import sys
+from contextlib import AsyncExitStack
 from pathlib import Path
 
 from langchain_core.messages import AIMessage
@@ -15,6 +16,8 @@ from langgraph.graph.state import CompiledStateGraph
 from agentrt.models import ModelConfig, build_chat_model
 from agentrt.observability import Pricing, ToolTrace, Usage, pricing_for
 from agentrt.runtime import RunStatus, build_graph
+from agentrt.sandbox import DockerSandbox, HostRunner, SandboxConfig, SandboxError
+from agentrt.sandbox.docker import DEFAULT_IMAGE, PYPI_HOSTS
 from agentrt.tools import (
     McpConfig,
     McpError,
@@ -72,13 +75,21 @@ async def run(
     max_steps: int,
     trace_file: Path | None = None,
     mcp_file: Path | None = None,
+    sandbox: SandboxConfig | None = None,
 ) -> RunStatus:
     config = ModelConfig.from_env()
     pricing = pricing_for(config.model)
     workspace = Workspace(repo)
-    registry = make_basic_tools(workspace)
     servers = McpConfig.load(mcp_file).mcp_servers if mcp_file else {}
-    async with connect_mcp_servers(registry, servers, workspace.root):
+    async with AsyncExitStack() as stack:
+        if sandbox is None:
+            print("[sandbox] off: commands run on this machine")
+            runner = HostRunner(workspace.root)
+        else:
+            print(f"[sandbox] starting {sandbox.image}" + (f", setup: {sandbox.setup}" if sandbox.setup else ""))
+            runner = await stack.enter_async_context(DockerSandbox(workspace.root, sandbox))
+        registry = make_basic_tools(workspace, runner)
+        await stack.enter_async_context(connect_mcp_servers(registry, servers, workspace.root))
         tools = ToolExecutor(registry, workspace, caller=getpass.getuser())
         graph = build_graph(build_chat_model(config), tools, system_prompt, max_steps=max_steps, pricing=pricing)
         return await _stream(graph, task, max_steps, config.model, pricing, trace_file)
@@ -144,15 +155,31 @@ def main(argv: list[str] | None = None) -> int:
     p_run.add_argument("--max-steps", type=int, default=30)
     p_run.add_argument("--trace", type=Path, help="write one JSON line per tool call to this file")
     p_run.add_argument("--mcp-config", type=Path, help='JSON file with "mcpServers" whose tools the agent may use')
+    p_run.add_argument("--image", default=DEFAULT_IMAGE, help="Docker image the commands run in (default: %(default)s)")
+    p_run.add_argument("--setup", help="command that installs dependencies before the agent starts, with limited network")
+    p_run.add_argument(
+        "--allow-host", action="append", metavar="HOST",
+        help=f"host the setup command may reach over HTTPS; repeatable (default: {', '.join(PYPI_HOSTS)})",
+    )
+    p_run.add_argument("--no-sandbox", action="store_true", help="run commands directly on this machine; trusted use only")
     args = parser.parse_args(argv)
+    if args.no_sandbox and (args.setup or args.allow_host):
+        parser.error("--setup and --allow-host need the sandbox")
+    sandbox = None
+    if not args.no_sandbox:
+        sandbox = SandboxConfig(
+            image=args.image, setup=args.setup, allowed_hosts=tuple(args.allow_host or PYPI_HOSTS)
+        )
 
     _load_dotenv(Path.cwd() / ".env")
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8", errors="replace")
     system_prompt = args.system_prompt.read_text(encoding="utf-8")
     try:
-        status = asyncio.run(run(args.repo, args.task, system_prompt, args.max_steps, args.trace, args.mcp_config))
-    except (McpError, ToolRegistrationError) as exc:
+        status = asyncio.run(
+            run(args.repo, args.task, system_prompt, args.max_steps, args.trace, args.mcp_config, sandbox)
+        )
+    except (McpError, SandboxError, ToolRegistrationError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
     return 0 if status == RunStatus.DONE else 1
