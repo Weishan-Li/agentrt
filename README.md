@@ -2,7 +2,7 @@
 
 在 LangGraph 之上自研的可复用 Agent Runtime（harness 层）。编排交给 LangGraph，工具、上下文、记忆、权限、校验、运行时控制、可观测七个模块自研，每个模块可单独开关，用消融实验量化各自的贡献。
 
-当前进度：**M1 工具层 + 沙箱 + MCP 已完成**。M0 只差迷你评测集。
+当前进度：**M1 工具层 + 沙箱 + MCP 已完成**，[5 题迷你评测集](evals/swebench/README.md)首次运行解决 4/5。
 
 ## 目前包含什么
 
@@ -80,9 +80,13 @@ Copy-Item -Recurse examples\buggy_repo $env:TEMP\buggy_repo
 
 `args`、`env`、`cwd`、`headers` 里可以写 `${变量名}` 引用环境变量，`${WORKSPACE}` 是 `--repo` 的绝对路径。令牌请用环境变量引用，不要直接写进文件。`cwd` 设成仓库目录时，用 Python 启动的 Server 要加 `-P`，否则仓库里的同名文件会被当成模块执行。
 
+## 评测
+
+[`evals/swebench/`](evals/swebench/README.md) 用 5 道 SWE-bench Lite 题目和官方判分工具检查每个版本。2026-12-28 用 `deepseek-flash` 解决 4/5，共 0.31 元。样本很小，只用于版本之间的对比。
+
 ## 里程碑
 
-- [ ] M0 骨架（真实模型已跑通，待迷你评测集）
+- [ ] M0 骨架（迷你评测集已跑通，待思考模式测试）
 - [x] M1 工具层 + 沙箱 + MCP
 - [ ] M2 上下文 + 校验
 - [ ] M3 运行时控制
