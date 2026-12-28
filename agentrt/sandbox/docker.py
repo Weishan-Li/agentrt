@@ -17,6 +17,7 @@ import io
 import os
 import shutil
 import uuid
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -27,7 +28,6 @@ DEFAULT_IMAGE = "python:3.12-slim"
 PROXY_IMAGE = "python:3.12-slim"
 PYPI_HOSTS = ("pypi.org", "files.pythonhosted.org")
 
-MOUNT = "/workspace"
 HOME = "/tmp/home"
 START_TIMEOUT = 600.0  # the first start may have to pull the image
 DOCKER_TIMEOUT = 60.0
@@ -42,6 +42,8 @@ class SandboxError(RuntimeError):
 @dataclass(frozen=True)
 class SandboxConfig:
     image: str = DEFAULT_IMAGE
+    mount: str = "/workspace"  # where the workspace appears in the container
+    env: Mapping[str, str] = field(default_factory=dict)  # added to the container's environment
     memory: str = "2g"
     cpus: float = 2.0
     pids: int = 512
@@ -54,11 +56,6 @@ class SandboxConfig:
 class DockerSandbox:
     """Async context manager that owns the container; also a CommandRunner."""
 
-    description = (
-        f"Commands run in a Linux container with the repository at {MOUNT} and no network access; "
-        "the .git directory is read-only."
-    )
-
     def __init__(self, root: Path, config: SandboxConfig = SandboxConfig()):
         self._root = root
         self._config = config
@@ -67,6 +64,10 @@ class DockerSandbox:
         self._proxy = f"{self.name}-proxy"
         self._network = f"{self.name}-setup"
         self._shell = "sh"
+        self.description = (
+            f"Commands run in a Linux container with the repository at {config.mount} and no network access; "
+            "the .git directory is read-only."
+        )
 
     async def __aenter__(self) -> "DockerSandbox":
         try:
@@ -106,7 +107,7 @@ class DockerSandbox:
             "--user", KEEPER_USER,
             *_limits(config.memory, config.cpus, config.pids),
             *self._mounts(),
-            "--workdir", MOUNT,
+            "--workdir", config.mount,
             *_env_args(self._environment()),
             "--entrypoint", "sleep",
             config.image, str(config.max_lifetime),
@@ -122,11 +123,11 @@ class DockerSandbox:
             await self._run_setup(config.setup)
 
     def _mounts(self) -> list[str]:
-        mounts = [_mount(self._root, MOUNT)]
+        mounts = [_mount(self._root, self._config.mount)]
         git = self._root / ".git"
         if git.exists():
             # Hooks and config in .git are run by git on the host, outside the sandbox.
-            mounts.append(_mount(git, f"{MOUNT}/.git", readonly=True))
+            mounts.append(_mount(git, f"{self._config.mount}/.git", readonly=True))
         return [arg for mount in mounts for arg in ("--mount", mount)]
 
     def _environment(self) -> dict[str, str]:
@@ -137,11 +138,23 @@ class DockerSandbox:
             "PYTHONUTF8": "1",
             "PYTHONDONTWRITEBYTECODE": "1",
             "PIP_DISABLE_PIP_VERSION_CHECK": "1",
-            # The mounted repository belongs to another user as far as git can tell.
-            "GIT_CONFIG_COUNT": "1",
-            "GIT_CONFIG_KEY_0": "safe.directory",
-            "GIT_CONFIG_VALUE_0": MOUNT,
+            **_git_config(self._git_settings()),
+            **self._config.env,
         }
+
+    def _git_settings(self) -> dict[str, str]:
+        # The mounted repository belongs to another user as far as git can tell.
+        settings = {"safe.directory": self._config.mount}
+        if os.name == "nt":
+            # File modes, links, inodes and owners look different through a Windows mount.
+            # Without these, git status reads every file again and lists unchanged ones.
+            settings |= {
+                "core.fileMode": "false",
+                "core.symlinks": "false",
+                "core.checkStat": "minimal",
+                "core.trustctime": "false",
+            }
+        return settings
 
     async def _start_proxy(self) -> None:
         await _docker(
@@ -251,6 +264,14 @@ def _mount(source: Path, target: str, readonly: bool = False) -> str:
 
 def _env_args(env: dict[str, str]) -> list[str]:
     return [arg for name, value in env.items() for arg in ("--env", f"{name}={value}")]
+
+
+def _git_config(settings: dict[str, str]) -> dict[str, str]:
+    """Git settings as environment variables, which need no writable config file."""
+    env = {"GIT_CONFIG_COUNT": str(len(settings))}
+    for i, (key, value) in enumerate(settings.items()):
+        env |= {f"GIT_CONFIG_KEY_{i}": key, f"GIT_CONFIG_VALUE_{i}": value}
+    return env
 
 
 def _binary() -> str:

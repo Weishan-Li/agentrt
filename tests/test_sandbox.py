@@ -83,6 +83,19 @@ async def test_container_is_locked_down(buggy_repo, monkeypatch):
     assert leftovers(sandbox) == ""
 
 
+@needs_docker
+async def test_mount_path_and_environment_can_be_chosen(buggy_repo):
+    git = ["git", "-c", "user.name=t", "-c", "user.email=t@example.invalid", "-c", "core.autocrlf=false"]
+    for args in (["init", "-q"], ["add", "--all"], ["commit", "-qm", "base"]):
+        subprocess.run([*git, *args], cwd=buggy_repo, check=True)
+    async with DockerSandbox(buggy_repo, SandboxConfig(mount="/testbed", env={"MARK": "1"})) as sandbox:
+        assert await output(sandbox, "pwd; echo $MARK") == "/testbed\n1"
+        assert "/testbed" in sandbox.description
+        # Settings that keep git usable on a mount, without a writable git config.
+        code, names = await sandbox.run("env | grep -c ^GIT_CONFIG_KEY_")
+        assert code == 0 and int(names) >= 1
+
+
 CONNECT = """python -c "
 import socket, sys
 for target in sys.argv[1:]:
