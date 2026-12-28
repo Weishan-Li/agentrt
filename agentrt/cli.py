@@ -7,7 +7,9 @@ import asyncio
 import getpass
 import os
 import sys
+from collections.abc import Callable
 from contextlib import AsyncExitStack
+from dataclasses import dataclass
 from pathlib import Path
 
 from langchain_core.messages import AIMessage
@@ -68,6 +70,16 @@ def _format_trace(t: ToolTrace) -> str:
     return text
 
 
+@dataclass(frozen=True)
+class RunResult:
+    status: RunStatus
+    steps: int
+    model: str
+    usage: Usage
+    pricing: Pricing | None
+    tool_traces: list[ToolTrace]
+
+
 async def run(
     repo: Path,
     task: str,
@@ -76,23 +88,25 @@ async def run(
     trace_file: Path | None = None,
     mcp_file: Path | None = None,
     sandbox: SandboxConfig | None = None,
-) -> RunStatus:
+    log: Callable[[str], None] = print,
+    command_timeout: float = 120.0,
+) -> RunResult:
     config = ModelConfig.from_env()
     pricing = pricing_for(config.model)
     workspace = Workspace(repo)
     servers = McpConfig.load(mcp_file).mcp_servers if mcp_file else {}
     async with AsyncExitStack() as stack:
         if sandbox is None:
-            print("[sandbox] off: commands run on this machine")
+            log("[sandbox] off: commands run on this machine")
             runner = HostRunner(workspace.root)
         else:
-            print(f"[sandbox] starting {sandbox.image}" + (f", setup: {sandbox.setup}" if sandbox.setup else ""))
+            log(f"[sandbox] starting {sandbox.image}" + (f", setup: {sandbox.setup}" if sandbox.setup else ""))
             runner = await stack.enter_async_context(DockerSandbox(workspace.root, sandbox))
-        registry = make_basic_tools(workspace, runner)
+        registry = make_basic_tools(workspace, runner, command_timeout)
         await stack.enter_async_context(connect_mcp_servers(registry, servers, workspace.root))
         tools = ToolExecutor(registry, workspace, caller=getpass.getuser())
         graph = build_graph(build_chat_model(config), tools, system_prompt, max_steps=max_steps, pricing=pricing)
-        return await _stream(graph, task, max_steps, config.model, pricing, trace_file)
+        return await _stream(graph, task, max_steps, config.model, pricing, trace_file, log)
 
 
 async def _stream(
@@ -102,8 +116,9 @@ async def _stream(
     model_name: str,
     pricing: Pricing | None,
     trace_file: Path | None,
-) -> RunStatus:
-    """Run the graph, printing each step and a summary."""
+    log: Callable[[str], None],
+) -> RunResult:
+    """Run the graph, logging each step and a summary."""
     final: dict = {}
     total = Usage()
     traces: list[ToolTrace] = []
@@ -119,9 +134,9 @@ async def _stream(
             final.update({k: v for k, v in delta.items() if k not in ("messages", "usage", "tool_traces")})
             if "usage" in delta:
                 total = total + delta["usage"]
-                print(f"[model] {_format_usage(delta['usage'], pricing)}")
+                log(f"[model] {_format_usage(delta['usage'], pricing)}")
             for msg, trace in zip(delta.get("messages", []), delta.get("tool_traces", [])):
-                print(f"[tool] {_format_trace(trace)}: {_preview(str(msg.content))}")
+                log(f"[tool] {_format_trace(trace)}: {_preview(str(msg.content))}")
                 traces.append(trace)
                 if trace_file is not None:
                     with trace_file.open("a", encoding="utf-8") as f:
@@ -129,20 +144,20 @@ async def _stream(
             for msg in delta.get("messages", []):
                 if isinstance(msg, AIMessage):
                     for call in msg.tool_calls:
-                        print(f"[call] {call['name']} {call['args']}")
+                        log(f"[call] {call['name']} {call['args']}")
                     if not msg.tool_calls and msg.content:
-                        print(f"[agent] {msg.content}")
+                        log(f"[agent] {msg.content}")
     status = final.get("status", RunStatus.RUNNING)
-    print(f"\nstatus={status} steps={final.get('step', 0)} model={model_name}")
-    print(f"usage: {total.calls} calls, {_format_usage(total, pricing)}")
+    log(f"\nstatus={status} steps={final.get('step', 0)} model={model_name}")
+    log(f"usage: {total.calls} calls, {_format_usage(total, pricing)}")
     failed = sum(t.status != "success" for t in traces)
-    print(
+    log(
         f"tools: {len(traces)} calls, {failed} failed, {sum(t.retries for t in traces)} retries, "
         f"{sum(t.fallback_used for t in traces)} fallbacks"
     )
     if pricing is None:
-        print("cost: unknown model price; set AGENTRT_PRICE_INPUT_HIT / _INPUT_MISS / _OUTPUT (per 1M tokens)")
-    return status
+        log("cost: unknown model price; set AGENTRT_PRICE_INPUT_HIT / _INPUT_MISS / _OUTPUT (per 1M tokens)")
+    return RunResult(status, final.get("step", 0), model_name, total, pricing, traces)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -176,13 +191,13 @@ def main(argv: list[str] | None = None) -> int:
         sys.stdout.reconfigure(encoding="utf-8", errors="replace")
     system_prompt = args.system_prompt.read_text(encoding="utf-8")
     try:
-        status = asyncio.run(
+        result = asyncio.run(
             run(args.repo, args.task, system_prompt, args.max_steps, args.trace, args.mcp_config, sandbox)
         )
     except (McpError, SandboxError, ToolRegistrationError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
-    return 0 if status == RunStatus.DONE else 1
+    return 0 if result.status == RunStatus.DONE else 1
 
 
 if __name__ == "__main__":

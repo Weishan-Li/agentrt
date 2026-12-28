@@ -5,3 +5,6 @@ __pycache__/
 .env
 *.egg-info/
 dist/
+
+# Eval runs: repositories, logs and the downloaded dataset
+evals/swebench/runs/

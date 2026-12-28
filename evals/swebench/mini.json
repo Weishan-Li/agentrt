@@ -1,0 +1,12 @@
+{
+  "dataset": "SWE-bench/SWE-bench_Lite",
+  "split": "test",
+  "selection": "The task with the lowest sha256('agentrt-mini-v1:' + instance_id) in each repository",
+  "tasks": [
+    "django__django-13265",
+    "sympy__sympy-21847",
+    "pytest-dev__pytest-7432",
+    "sphinx-doc__sphinx-8721",
+    "pylint-dev__pylint-7228"
+  ]
+}
