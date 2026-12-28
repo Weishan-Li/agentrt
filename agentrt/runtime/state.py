@@ -7,7 +7,7 @@ from typing import Annotated, TypedDict
 from langchain_core.messages import BaseMessage
 from langgraph.graph.message import add_messages
 
-from agentrt.observability import Usage
+from agentrt.observability import ToolTrace, Usage
 
 
 class RunStatus(StrEnum):
@@ -26,3 +26,5 @@ class AgentState(TypedDict, total=False):
     status: RunStatus
     # Summed over every model call in the run.
     usage: Annotated[Usage, operator.add]
+    # One entry per tool call, in call order.
+    tool_traces: Annotated[list[ToolTrace], operator.add]

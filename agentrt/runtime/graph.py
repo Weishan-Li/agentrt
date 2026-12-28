@@ -12,28 +12,25 @@ and off for ablation without touching the graph.
 
 from __future__ import annotations
 
-from collections.abc import Sequence
-
 from langchain_core.language_models import BaseChatModel
-from langchain_core.messages import AIMessage, ToolMessage
-from langchain_core.tools import BaseTool
+from langchain_core.messages import AIMessage
 from langgraph.graph import END, START, StateGraph
 from langgraph.graph.state import CompiledStateGraph
 
 from agentrt.context import assemble_messages
 from agentrt.observability import Pricing, usage_from_message
 from agentrt.runtime.state import AgentState, RunStatus
+from agentrt.tools import ToolExecutor
 
 
 def build_graph(
     model: BaseChatModel,
-    tools: Sequence[BaseTool],
+    tools: ToolExecutor,
     system_prompt: str,
     max_steps: int = 30,
     pricing: Pricing | None = None,
 ) -> CompiledStateGraph:
-    tools_by_name = {t.name: t for t in tools}
-    bound_model = model.bind_tools(list(tools))
+    bound_model = model.bind_tools(tools.schemas())
 
     async def assemble_context(state: AgentState) -> dict:
         prompt = assemble_messages(system_prompt, state["task"], state.get("messages", []))
@@ -46,21 +43,8 @@ def build_graph(
     async def execute_tools(state: AgentState) -> dict:
         last = state["messages"][-1]
         assert isinstance(last, AIMessage)
-        results: list[ToolMessage] = []
-        # M0: sequential. M1 runs read-only tools concurrently via the registry.
-        for call in last.tool_calls:
-            tool = tools_by_name.get(call["name"])
-            if tool is None:
-                content, status = f"unknown tool: {call['name']}", "error"
-            else:
-                try:
-                    content, status = str(await tool.ainvoke(call["args"])), "success"
-                except Exception as exc:  # errors go back to the model, not up the stack
-                    content, status = f"{type(exc).__name__}: {exc}", "error"
-            results.append(
-                ToolMessage(content=content, tool_call_id=call["id"], name=call["name"], status=status)
-            )
-        return {"messages": results}
+        messages, traces = await tools.execute(last)
+        return {"messages": messages, "tool_traces": traces}
 
     async def check_termination(state: AgentState) -> dict:
         step = state.get("step", 0) + 1
@@ -69,7 +53,8 @@ def build_graph(
 
     def after_model(state: AgentState) -> str:
         last = state["messages"][-1]
-        if isinstance(last, AIMessage) and last.tool_calls:
+        # A call with malformed JSON is still a call: answer it instead of ending the run.
+        if isinstance(last, AIMessage) and (last.tool_calls or last.invalid_tool_calls):
             return "execute_tools"
         return "finish"
 
