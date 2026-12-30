@@ -84,6 +84,8 @@ Copy-Item -Recurse examples\buggy_repo $env:TEMP\buggy_repo
 
 [`evals/swebench/`](evals/swebench/README.md) 用 5 道 SWE-bench Lite 题目和官方判分工具检查每个版本。2026-12-28 用 `deepseek-flash`（开启思考）跑了两轮，分别解决 4/5 和 3/5，费用 0.31 和 0.24 元。样本很小，只用于版本之间的对比。
 
+模型选择和完整消融实验的预算见[决定记录](docs/decisions/0001-models-and-ablation-budget.md)。
+
 ## 里程碑
 
 - [x] M0 骨架
