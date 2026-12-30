@@ -18,7 +18,7 @@ from langgraph.graph.state import CompiledStateGraph
 from agentrt.context import ContextConfig, ContextManager, ContextShrink
 from agentrt.models import ModelConfig, build_chat_model
 from agentrt.observability import Pricing, ToolTrace, Usage, pricing_for
-from agentrt.runtime import RunStatus, build_graph
+from agentrt.runtime import ExploreConfig, Explorer, RunStatus, build_graph
 from agentrt.sandbox import CommandRunner, DockerSandbox, HostRunner, SandboxConfig, SandboxError
 from agentrt.sandbox.docker import DEFAULT_IMAGE, PYPI_HOSTS
 from agentrt.tools import (
@@ -101,10 +101,12 @@ async def run(
     command_timeout: float = 120.0,
     context: ContextConfig | None = ContextConfig(),
     validation: ValidationConfig | None = None,
+    explore: ExploreConfig | None = None,
 ) -> RunResult:
     """Run the agent on a repository. context=None sends the whole history every turn.
 
     validation=None takes the model's word for it when it says the task is done.
+    explore adds a tool that searches the repository in a sub-agent.
     """
     config = ModelConfig.from_env()
     pricing = pricing_for(config.model)
@@ -119,14 +121,17 @@ async def run(
             runner = await stack.enter_async_context(DockerSandbox(workspace.root, sandbox))
         registry = make_basic_tools(workspace, runner, command_timeout)
         await stack.enter_async_context(connect_mcp_servers(registry, servers, workspace.root))
-        tools = ToolExecutor(registry, workspace, caller=getpass.getuser())
+        model = build_chat_model(config)
+        user = getpass.getuser()
+        explorer = Explorer(explore, model, registry, workspace, user, pricing, context) if explore else None
+        tools = ToolExecutor(registry, workspace, caller=user)
         manager = ContextManager(context, workspace, tools.schemas()) if context else None
         validator = await _start_validator(validation, workspace, runner, log) if validation else None
         if validator:
             stack.callback(validator.close)
         graph = build_graph(
-            build_chat_model(config), tools, system_prompt, max_steps=max_steps, pricing=pricing, context=manager,
-            validator=validator,
+            model, tools, system_prompt, max_steps=max_steps, pricing=pricing, context=manager,
+            validator=validator, explorer=explorer,
         )
         return await _stream(graph, task, max_steps, config.model, pricing, trace_file, log)
 
@@ -192,9 +197,14 @@ async def _stream(
                 total = total + delta["usage"]
                 if node == "call_model":  # a summary's usage may be the sum of several attempts
                     largest_prompt = max(largest_prompt, delta["usage"].input_tokens)
-                log(f"[{'summary' if node == 'summarize_history' else 'model'}] {_format_usage(delta['usage'], pricing)}")
-            for msg, trace in zip(delta.get("messages", []), delta.get("tool_traces", [])):
-                log(f"[tool] {_format_trace(trace)}: {_preview(str(msg.content))}")
+                source = {"summarize_history": "summary", "execute_tools": "explore"}.get(node, "model")
+                log(f"[{source}] {_format_usage(delta['usage'], pricing)}")
+            results = delta.get("messages", [])
+            for i, trace in enumerate(delta.get("tool_traces", [])):
+                if i < len(results):
+                    log(f"[tool] {_format_trace(trace)}: {_preview(str(results[i].content))}")
+                else:
+                    log(f"[explore] {_format_trace(trace)}: {trace.args_summary}")
                 traces.append(trace)
                 if trace_file is not None:
                     with trace_file.open("a", encoding="utf-8") as f:
@@ -240,6 +250,9 @@ def main(argv: list[str] | None = None) -> int:
     )
     p_run.add_argument(
         "--no-summary", action="store_true", help="never let the model condense older turns to stay within the budget"
+    )
+    p_run.add_argument(
+        "--explore", action="store_true", help="add a tool that answers broad questions about the repository in a sub-agent"
     )
     p_run.add_argument("--trace", type=Path, help="write one JSON line per tool call to this file")
     p_run.add_argument("--mcp-config", type=Path, help='JSON file with "mcpServers" whose tools the agent may use')
@@ -298,6 +311,7 @@ def main(argv: list[str] | None = None) -> int:
             run(
                 args.repo, args.task, system_prompt, args.max_steps, args.trace, args.mcp_config, sandbox,
                 context=context, validation=validation,
+                explore=ExploreConfig() if args.explore else None,
             )
         )
     except (McpError, SandboxError, ToolRegistrationError, ValidationError) as exc:

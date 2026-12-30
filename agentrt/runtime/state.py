@@ -44,5 +44,5 @@ class AgentState(TypedDict, total=False):
     status: RunStatus
     # Summed over every model call in the run.
     usage: Annotated[Usage, operator.add]
-    # One entry per tool call, in call order.
+    # One entry per tool call, in call order; after each turn's own calls follow those of its sub-agents.
     tool_traces: Annotated[list[ToolTrace], operator.add]

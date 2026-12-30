@@ -13,6 +13,7 @@
 | 上下文组装 | `agentrt/context/assembler.py` | 固定顺序：系统区 → 任务区 → 工作区 |
 | 上下文预算 | `agentrt/context/manager.py` | 每次请求都不超过 Token 预算（默认 128,000，含回复预留）：先去掉已过时的工具输出，再把较早的大段输出移到文件，只留预览和路径；仍放不下时以 `context_limit` 结束。成批处理，减少前缀缓存失效；`--context-tokens 0` 关闭 |
 | 对话总结 | `agentrt/context/summary.py` | 上面的筛选还不够时，让模型把较早的轮次总结成已完成事项、关键发现、未决问题三段，原文存到 `.agentrt/history/`。格式不对就带着原因重试，最多两次；仍失败则只用筛选。费用计入本次运行；`--no-summary` 关闭 |
+| 探索子 Agent | `agentrt/runtime/explore.py` | `--explore` 开启。大范围搜索交给子 Agent 在独立上下文里做，主 Agent 只收到带 `路径:行号` 的结论。子 Agent 只能用只读工具，有自己的步数上限；到上限时返回说明原因的失败。用量和工具调用计入本次运行 |
 | 结构化输出 | `agentrt/validation/structured.py` | 要求模型按 Pydantic 定义回复 JSON，不合格时说明原因再问，供总结等步骤使用 |
 | 工具注册中心 | `agentrt/tools/registry.py` | 声明参数 Schema、风险等级、幂等性、超时、重试、降级和可见角色；声明有误在启动时报错 |
 | 工具执行器 | `agentrt/tools/executor.py` | 参数校验、只读调用并行、超时、只对幂等工具重试、降级；超过 20 KB 的输出存到 `.agentrt/`，只回摘要和路径 |
@@ -114,7 +115,7 @@ Copy-Item -Recurse examples\buggy_repo $env:TEMP\buggy_repo
 
 - [x] M0 骨架
 - [x] M1 工具层 + 沙箱 + MCP
-- [ ] M2 上下文 + 校验（Token 预算、结果校验、对话总结已完成）
+- [ ] M2 上下文 + 校验（Token 预算、结果校验、对话总结、探索子 Agent 已完成，效果待测）
 - [ ] M3 运行时控制
 - [ ] M4 权限
 - [ ] M5 记忆 + 服务化
