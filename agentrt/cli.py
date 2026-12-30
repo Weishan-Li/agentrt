@@ -83,8 +83,10 @@ class RunResult:
     # Backend configurations the provider reported. A new one can mean a new model behind the same name.
     fingerprints: list[str]
     context_shrinks: list[ContextShrink]
-    largest_prompt: int  # tokens, as counted by the provider
+    largest_prompt: int  # tokens, as counted by the provider; without summary requests
     checks: list[CheckResult]  # empty without validation
+    summaries: int  # times older turns were condensed by the model
+    failed_summaries: int
 
 
 async def run(
@@ -158,11 +160,12 @@ async def _stream(
     shrinks: list[ContextShrink] = []
     largest_prompt = 0
     checks: list[CheckResult] = []
+    summaries = failed_summaries = 0
     if trace_file is not None:
         trace_file.write_text("", encoding="utf-8")
     async for update in graph.astream(
         {"task": task, "messages": [], "step": 0},
-        config={"recursion_limit": max_steps * 5 + 10},
+        config={"recursion_limit": max_steps * 6 + 10},
         stream_mode="updates",
     ):
         for node, delta in update.items():
@@ -174,13 +177,22 @@ async def _stream(
                     f"{shrink.superseded} outdated outputs dropped, {shrink.moved_to_files} moved to files"
                 )
                 shrinks.append(shrink)
+            for error in delta.get("summary_errors", []):
+                log(f"[summary] attempt rejected: {error}")
+            if "summary" in delta:
+                summaries += 1
+                log(f"[summary] the first {delta['summary'].turns} turns were condensed\n{delta['summary'].render()}")
+            if "summary_failures" in delta:
+                failed_summaries += 1
+                log("[summary] failed; the run goes on without")
             for check in delta.get("checks", []):
                 checks.append(check)
                 log("[check] passed" if check.passed else "[check] rejected\n" + "\n".join(check.problems))
             if "usage" in delta:
                 total = total + delta["usage"]
-                largest_prompt = max(largest_prompt, delta["usage"].input_tokens)
-                log(f"[model] {_format_usage(delta['usage'], pricing)}")
+                if node == "call_model":  # a summary's usage may be the sum of several attempts
+                    largest_prompt = max(largest_prompt, delta["usage"].input_tokens)
+                log(f"[{'summary' if node == 'summarize_history' else 'model'}] {_format_usage(delta['usage'], pricing)}")
             for msg, trace in zip(delta.get("messages", []), delta.get("tool_traces", [])):
                 log(f"[tool] {_format_trace(trace)}: {_preview(str(msg.content))}")
                 traces.append(trace)
@@ -210,7 +222,7 @@ async def _stream(
         log("cost: unknown model price; set AGENTRT_PRICE_INPUT_HIT / _INPUT_MISS / _OUTPUT (per 1M tokens)")
     return RunResult(
         status, final.get("step", 0), model_name, total, pricing, traces, sorted(fingerprints), shrinks, largest_prompt,
-        checks,
+        checks, summaries, failed_summaries,
     )
 
 
@@ -225,6 +237,9 @@ def main(argv: list[str] | None = None) -> int:
     p_run.add_argument(
         "--context-tokens", type=int, default=ContextConfig.max_tokens, metavar="N",
         help="token budget for prompt and reply; 0 always sends the whole history (default: %(default)s)",
+    )
+    p_run.add_argument(
+        "--no-summary", action="store_true", help="never let the model condense older turns to stay within the budget"
     )
     p_run.add_argument("--trace", type=Path, help="write one JSON line per tool call to this file")
     p_run.add_argument("--mcp-config", type=Path, help='JSON file with "mcpServers" whose tools the agent may use')
@@ -256,7 +271,7 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("--setup and --allow-host need the sandbox")
     if args.context_tokens < 0:
         parser.error("--context-tokens must not be negative")
-    context = ContextConfig(args.context_tokens) if args.context_tokens else None
+    context = ContextConfig(args.context_tokens, summarize=not args.no_summary) if args.context_tokens else None
     if args.require_all_pass and not args.test:
         parser.error("--require-all-pass needs --test")
     if args.test_timeout <= 0:
