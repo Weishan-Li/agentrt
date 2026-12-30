@@ -64,6 +64,7 @@ class DockerSandbox:
         self._proxy = f"{self.name}-proxy"
         self._network = f"{self.name}-setup"
         self._shell = "sh"
+        self.root = config.mount
         self.description = (
             f"Commands run in a Linux container with the repository at {config.mount} and no network access; "
             "the .git directory is read-only."
@@ -80,8 +81,8 @@ class DockerSandbox:
     async def __aexit__(self, *_: object) -> None:
         await self._remove()
 
-    async def run(self, command: str) -> tuple[int, bytes]:
-        code, out = await self._exec(command)
+    async def run(self, command: str, env: Mapping[str, str] | None = None) -> tuple[int, bytes]:
+        code, out = await self._exec(command, env)
         if code != 0 and out.startswith(b"Error response from daemon"):
             raise SandboxError(f"the sandbox container is gone: {out.decode(errors='replace').strip()}")
         return code, out
@@ -213,7 +214,7 @@ class DockerSandbox:
 
     # --- commands ---------------------------------------------------------------
 
-    async def _exec(self, command: str, env: dict[str, str] | None = None) -> tuple[int, bytes]:
+    async def _exec(self, command: str, env: Mapping[str, str] | None = None) -> tuple[int, bytes]:
         proc = await asyncio.create_subprocess_exec(
             _binary(), "exec", "--user", _agent_user(), *_env_args(env or {}), self.name, self._shell, "-c", command,
             env=child_env(),
@@ -262,7 +263,7 @@ def _mount(source: Path, target: str, readonly: bool = False) -> str:
     return line.getvalue()
 
 
-def _env_args(env: dict[str, str]) -> list[str]:
+def _env_args(env: Mapping[str, str]) -> list[str]:
     return [arg for name, value in env.items() for arg in ("--env", f"{name}={value}")]
 
 

@@ -1,12 +1,15 @@
 """The main graph.
 
     START -> assemble_context -> call_model --(tool calls)--> execute_tools -> check_termination
-                    ^                 |                                            |
-                    |                 +--(no tool calls: DONE)--> END              |
-                    +----------------------(continue)------------------------------+
+                  ^   ^               |                                            |
+                  |   |               +--(no tool calls)--> validate_result        |
+                  |   +--(rejected: feedback)-------------------+  |               |
+                  |                              (DONE, CHECK_FAILED) --> END      |
+                  +------------------------(continue)------------------------------+
                                                          (STEP_LIMIT) --> END
 
 assemble_context goes to END (CONTEXT_LIMIT) when the prompt cannot fit its budget.
+Without a validator the run is DONE as soon as the model stops calling tools.
 
 Each node calls exactly one module, so later milestones can switch modules on
 and off for ablation without touching the graph.
@@ -15,7 +18,7 @@ and off for ablation without touching the graph.
 from __future__ import annotations
 
 from langchain_core.language_models import BaseChatModel
-from langchain_core.messages import AIMessage
+from langchain_core.messages import AIMessage, HumanMessage
 from langgraph.graph import END, START, StateGraph
 from langgraph.graph.state import CompiledStateGraph
 
@@ -23,6 +26,7 @@ from agentrt.context import ContextManager, assemble_messages
 from agentrt.observability import Pricing, usage_from_message
 from agentrt.runtime.state import AgentState, RunStatus
 from agentrt.tools import ToolExecutor
+from agentrt.validation import ResultValidator
 
 
 def build_graph(
@@ -32,6 +36,7 @@ def build_graph(
     max_steps: int = 30,
     pricing: Pricing | None = None,
     context: ContextManager | None = None,
+    validator: ResultValidator | None = None,
 ) -> CompiledStateGraph:
     """Without a context manager the model always gets the whole history."""
     bound_model = model.bind_tools(tools.schemas())
@@ -77,10 +82,23 @@ def build_graph(
         # A call with malformed JSON is still a call: answer it instead of ending the run.
         if isinstance(last, AIMessage) and (last.tool_calls or last.invalid_tool_calls):
             return "execute_tools"
-        return "finish"
+        return "validate_result"
 
-    async def finish(state: AgentState) -> dict:
-        return {"status": RunStatus.DONE}
+    async def validate_result(state: AgentState) -> dict:
+        if validator is None:
+            return {"status": RunStatus.DONE}
+        result = await validator.check()
+        if result.passed:
+            return {"status": RunStatus.DONE, "checks": [result]}
+        # A rejection counts as a step, so a model that keeps claiming to be done cannot loop forever.
+        step = state.get("step", 0) + 1
+        update = {"checks": [result], "step": step}
+        if step >= max_steps or len(state.get("checks", [])) >= validator.max_rejections:
+            return {**update, "status": RunStatus.CHECK_FAILED}
+        return {**update, "status": RunStatus.RUNNING, "messages": [HumanMessage(result.feedback())]}
+
+    def after_validation(state: AgentState) -> str:
+        return "assemble_context" if state["status"] == RunStatus.RUNNING else END
 
     def after_check(state: AgentState) -> str:
         return END if state["status"] == RunStatus.STEP_LIMIT else "assemble_context"
@@ -90,11 +108,11 @@ def build_graph(
     graph.add_node("call_model", call_model)
     graph.add_node("execute_tools", execute_tools)
     graph.add_node("check_termination", check_termination)
-    graph.add_node("finish", finish)
+    graph.add_node("validate_result", validate_result)
     graph.add_edge(START, "assemble_context")
     graph.add_conditional_edges("assemble_context", after_assembly, ["call_model", END])
-    graph.add_conditional_edges("call_model", after_model, ["execute_tools", "finish"])
+    graph.add_conditional_edges("call_model", after_model, ["execute_tools", "validate_result"])
     graph.add_edge("execute_tools", "check_termination")
     graph.add_conditional_edges("check_termination", after_check, ["assemble_context", END])
-    graph.add_edge("finish", END)
+    graph.add_conditional_edges("validate_result", after_validation, ["assemble_context", END])
     return graph.compile()
