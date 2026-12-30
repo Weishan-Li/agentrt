@@ -149,7 +149,11 @@ class ToolExecutor:
         size = len(content.encode("utf-8", errors="replace"))
         content, offloaded_to = self._offload(name, content, size)
         message = ToolMessage(
-            content=content, tool_call_id=call["id"], name=name, status="success" if ok else "error"
+            content=content,
+            tool_call_id=call["id"],
+            name=name,
+            status="success" if ok else "error",
+            artifact=offloaded_to,  # not sent to the model
         )
         trace = ToolTrace(
             call_id=call["id"],

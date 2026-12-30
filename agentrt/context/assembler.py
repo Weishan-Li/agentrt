@@ -2,7 +2,7 @@
 
 Fixed order, so the stable prefix can hit server-side prefix caching:
 system zone -> task zone -> working zone (conversation so far).
-M2 adds the token budget, history filtering, compaction and the memory zone.
+manager.py keeps the result within a token budget; M5 adds the memory zone.
 """
 
 from __future__ import annotations

@@ -7,6 +7,7 @@ from typing import Annotated, TypedDict
 from langchain_core.messages import BaseMessage
 from langgraph.graph.message import add_messages
 
+from agentrt.context import ContextShrink
 from agentrt.observability import ToolTrace, Usage
 
 
@@ -14,6 +15,7 @@ class RunStatus(StrEnum):
     RUNNING = "running"
     DONE = "done"  # the model stopped calling tools
     STEP_LIMIT = "step_limit"  # step budget used up
+    CONTEXT_LIMIT = "context_limit"  # the prompt cannot be made small enough
 
 
 class AgentState(TypedDict, total=False):
@@ -22,6 +24,11 @@ class AgentState(TypedDict, total=False):
     messages: Annotated[list[BaseMessage], add_messages]
     # What the model sees this turn; rebuilt by assemble_context every turn.
     prompt: list[BaseMessage]
+    # Tool outputs the model no longer sees in full: message id -> what it sees instead.
+    replaced: Annotated[dict[str, str], operator.or_]
+    # The provider's token count of the last prompt divided by our estimate.
+    token_scale: float
+    context_shrinks: Annotated[list[ContextShrink], operator.add]
     step: int
     status: RunStatus
     # Summed over every model call in the run.
