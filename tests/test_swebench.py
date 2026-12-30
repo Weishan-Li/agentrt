@@ -5,10 +5,21 @@ from __future__ import annotations
 import io
 import subprocess
 import tarfile
+from datetime import datetime, timedelta
 
 import pytest
 
-from evals.swebench.run import extract, format_table, git, load_tasks, make_patch, remove_tree, snapshot
+from agentrt.observability.usage import BEIJING, PRICE_TABLE
+from evals.swebench.run import (
+    extract,
+    format_table,
+    git,
+    load_tasks,
+    make_patch,
+    remove_tree,
+    snapshot,
+    wait_for_offpeak,
+)
 
 
 def _tar(files: dict[str, bytes], links: dict[str, str] = {}) -> bytes:
@@ -78,3 +89,16 @@ def test_table_shows_failures_and_unknown_cost():
     assert "| a | yes | done | 3 | 1,000 (50%) | 10 | 0.5000 CNY | 4s |" in table
     assert "| b | no | error | - |" in table
     assert "**1/2**" in table and "at least 0.5000 CNY" in table
+
+
+async def test_run_waits_until_peak_prices_end(capsys):
+    clock = [datetime(2026, 12, 21, 11, 58, 30, tzinfo=BEIJING)]
+
+    async def sleep(seconds):
+        clock[0] += timedelta(seconds=seconds)
+
+    await wait_for_offpeak(PRICE_TABLE["deepseek-flash"], "a", now=lambda: clock[0], sleep=sleep)
+    assert clock[0] == datetime(2026, 12, 21, 12, 0, tzinfo=BEIJING)
+    assert capsys.readouterr().out.count("waiting for off-peak prices at 12:00") == 1
+
+    await wait_for_offpeak(None, "a", now=lambda: datetime(2026, 12, 21, 10, tzinfo=BEIJING), sleep=None)

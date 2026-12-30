@@ -65,6 +65,13 @@ class Pricing:
         t = local.time()
         return time(9) <= t < time(12) or time(14) <= t < time(18)
 
+    def peak_ends(self, at: datetime) -> datetime | None:
+        """When the current peak period ends, or None if waiting would not be cheaper."""
+        if self.peak_schedule is None or not self.is_peak(at):
+            return None
+        local = at.astimezone(BEIJING)
+        return local.replace(hour=12 if local.hour < 12 else 18, minute=0, second=0, microsecond=0)
+
     def cost(self, usage: Usage, at: datetime) -> float:
         peak = self.is_peak(at)
         hit, miss, out = self.input_hit, self.input_miss, self.output
