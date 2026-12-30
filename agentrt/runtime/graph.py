@@ -6,6 +6,8 @@
                     +----------------------(continue)------------------------------+
                                                          (STEP_LIMIT) --> END
 
+assemble_context goes to END (CONTEXT_LIMIT) when the prompt cannot fit its budget.
+
 Each node calls exactly one module, so later milestones can switch modules on
 and off for ablation without touching the graph.
 """
@@ -17,7 +19,7 @@ from langchain_core.messages import AIMessage
 from langgraph.graph import END, START, StateGraph
 from langgraph.graph.state import CompiledStateGraph
 
-from agentrt.context import assemble_messages
+from agentrt.context import ContextManager, assemble_messages
 from agentrt.observability import Pricing, usage_from_message
 from agentrt.runtime.state import AgentState, RunStatus
 from agentrt.tools import ToolExecutor
@@ -29,16 +31,32 @@ def build_graph(
     system_prompt: str,
     max_steps: int = 30,
     pricing: Pricing | None = None,
+    context: ContextManager | None = None,
 ) -> CompiledStateGraph:
+    """Without a context manager the model always gets the whole history."""
     bound_model = model.bind_tools(tools.schemas())
 
     async def assemble_context(state: AgentState) -> dict:
-        prompt = assemble_messages(system_prompt, state["task"], state.get("messages", []))
-        return {"prompt": prompt, "status": RunStatus.RUNNING}
+        history = state.get("messages", [])
+        if context is None:
+            return {"prompt": assemble_messages(system_prompt, state["task"], history), "status": RunStatus.RUNNING}
+        fitted = context.assemble(
+            system_prompt, state["task"], history, state.get("replaced", {}), state.get("token_scale", 1.0)
+        )
+        return {
+            "prompt": fitted.messages,
+            "replaced": fitted.replaced,
+            "context_shrinks": [fitted.shrink] if fitted.shrink else [],
+            "status": RunStatus.RUNNING if fitted.fits else RunStatus.CONTEXT_LIMIT,
+        }
 
     async def call_model(state: AgentState) -> dict:
         reply = await bound_model.ainvoke(state["prompt"])
-        return {"messages": [reply], "usage": usage_from_message(reply, pricing)}
+        usage = usage_from_message(reply, pricing)
+        update: dict = {"messages": [reply], "usage": usage}
+        if context is not None and usage.input_tokens:
+            update["token_scale"] = usage.input_tokens / context.estimate(state["prompt"])
+        return update
 
     async def execute_tools(state: AgentState) -> dict:
         last = state["messages"][-1]
@@ -50,6 +68,9 @@ def build_graph(
         step = state.get("step", 0) + 1
         status = RunStatus.STEP_LIMIT if step >= max_steps else RunStatus.RUNNING
         return {"step": step, "status": status}
+
+    def after_assembly(state: AgentState) -> str:
+        return END if state["status"] == RunStatus.CONTEXT_LIMIT else "call_model"
 
     def after_model(state: AgentState) -> str:
         last = state["messages"][-1]
@@ -71,7 +92,7 @@ def build_graph(
     graph.add_node("check_termination", check_termination)
     graph.add_node("finish", finish)
     graph.add_edge(START, "assemble_context")
-    graph.add_edge("assemble_context", "call_model")
+    graph.add_conditional_edges("assemble_context", after_assembly, ["call_model", END])
     graph.add_conditional_edges("call_model", after_model, ["execute_tools", "finish"])
     graph.add_edge("execute_tools", "check_termination")
     graph.add_conditional_edges("check_termination", after_check, ["assemble_context", END])

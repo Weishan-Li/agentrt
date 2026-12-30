@@ -2,7 +2,7 @@
 
 在 LangGraph 之上自研的可复用 Agent Runtime（harness 层）。编排交给 LangGraph，工具、上下文、记忆、权限、校验、运行时控制、可观测七个模块自研，每个模块可单独开关，用消融实验量化各自的贡献。
 
-当前进度：**M1 工具层 + 沙箱 + MCP 已完成**，[5 题迷你评测集](evals/swebench/README.md)首次运行解决 4/5。
+当前进度：**M2 上下文 + 校验进行中**，M0、M1 已完成。[5 题迷你评测集](evals/swebench/README.md)最近两轮解决 4/5 和 3/5。
 
 ## 目前包含什么
 
@@ -11,6 +11,7 @@
 | 主图 | `agentrt/runtime/graph.py` | 上下文组装 → 模型调用 → 工具执行 → 终止判断，步数上限 |
 | 模型适配 | `agentrt/models.py` | 任意 OpenAI 兼容接口，温度默认 0；`AGENTRT_THINKING` 开关思考模式，并在后续请求中回传思考内容（DeepSeek 用工具时的要求） |
 | 上下文组装 | `agentrt/context/assembler.py` | 固定顺序：系统区 → 任务区 → 工作区 |
+| 上下文预算 | `agentrt/context/manager.py` | 每次请求都不超过 Token 预算（默认 128,000，含回复预留）：先去掉已过时的工具输出，再把较早的大段输出移到文件，只留预览和路径；仍放不下时以 `context_limit` 结束。成批处理，减少前缀缓存失效；`--context-tokens 0` 关闭 |
 | 工具注册中心 | `agentrt/tools/registry.py` | 声明参数 Schema、风险等级、幂等性、超时、重试、降级和可见角色；声明有误在启动时报错 |
 | 工具执行器 | `agentrt/tools/executor.py` | 参数校验、只读调用并行、超时、只对幂等工具重试、降级；超过 20 KB 的输出存到 `.agentrt/`，只回摘要和路径 |
 | 内置工具 | `agentrt/tools/basic.py` | `read_file`、`list_dir`、`grep`、`edit_file`、`run_command`；文件工具的路径限定在仓库内，`.git` 只读；`run_command` 交给沙箱执行 |
@@ -90,7 +91,7 @@ Copy-Item -Recurse examples\buggy_repo $env:TEMP\buggy_repo
 
 - [x] M0 骨架
 - [x] M1 工具层 + 沙箱 + MCP
-- [ ] M2 上下文 + 校验
+- [ ] M2 上下文 + 校验（Token 预算已完成）
 - [ ] M3 运行时控制
 - [ ] M4 权限
 - [ ] M5 记忆 + 服务化

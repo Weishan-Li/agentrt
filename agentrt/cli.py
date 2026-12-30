@@ -15,6 +15,7 @@ from pathlib import Path
 from langchain_core.messages import AIMessage
 from langgraph.graph.state import CompiledStateGraph
 
+from agentrt.context import ContextConfig, ContextManager, ContextShrink
 from agentrt.models import ModelConfig, build_chat_model
 from agentrt.observability import Pricing, ToolTrace, Usage, pricing_for
 from agentrt.runtime import RunStatus, build_graph
@@ -80,6 +81,8 @@ class RunResult:
     tool_traces: list[ToolTrace]
     # Backend configurations the provider reported. A new one can mean a new model behind the same name.
     fingerprints: list[str]
+    context_shrinks: list[ContextShrink]
+    largest_prompt: int  # tokens, as counted by the provider
 
 
 async def run(
@@ -92,7 +95,9 @@ async def run(
     sandbox: SandboxConfig | None = None,
     log: Callable[[str], None] = print,
     command_timeout: float = 120.0,
+    context: ContextConfig | None = ContextConfig(),
 ) -> RunResult:
+    """Run the agent on a repository. context=None sends the whole history every turn."""
     config = ModelConfig.from_env()
     pricing = pricing_for(config.model)
     workspace = Workspace(repo)
@@ -107,7 +112,10 @@ async def run(
         registry = make_basic_tools(workspace, runner, command_timeout)
         await stack.enter_async_context(connect_mcp_servers(registry, servers, workspace.root))
         tools = ToolExecutor(registry, workspace, caller=getpass.getuser())
-        graph = build_graph(build_chat_model(config), tools, system_prompt, max_steps=max_steps, pricing=pricing)
+        manager = ContextManager(context, workspace, tools.schemas()) if context else None
+        graph = build_graph(
+            build_chat_model(config), tools, system_prompt, max_steps=max_steps, pricing=pricing, context=manager
+        )
         return await _stream(graph, task, max_steps, config.model, pricing, trace_file, log)
 
 
@@ -125,6 +133,8 @@ async def _stream(
     total = Usage()
     traces: list[ToolTrace] = []
     fingerprints: set[str] = set()
+    shrinks: list[ContextShrink] = []
+    largest_prompt = 0
     if trace_file is not None:
         trace_file.write_text("", encoding="utf-8")
     async for update in graph.astream(
@@ -134,9 +144,16 @@ async def _stream(
     ):
         for node, delta in update.items():
             delta = delta or {}
-            final.update({k: v for k, v in delta.items() if k not in ("messages", "usage", "tool_traces")})
+            final.update({k: v for k, v in delta.items() if k in ("status", "step")})
+            for shrink in delta.get("context_shrinks", []):
+                log(
+                    f"[context] about {shrink.tokens_before:,} -> {shrink.tokens_after:,} tokens: "
+                    f"{shrink.superseded} outdated outputs dropped, {shrink.moved_to_files} moved to files"
+                )
+                shrinks.append(shrink)
             if "usage" in delta:
                 total = total + delta["usage"]
+                largest_prompt = max(largest_prompt, delta["usage"].input_tokens)
                 log(f"[model] {_format_usage(delta['usage'], pricing)}")
             for msg, trace in zip(delta.get("messages", []), delta.get("tool_traces", [])):
                 log(f"[tool] {_format_trace(trace)}: {_preview(str(msg.content))}")
@@ -162,7 +179,9 @@ async def _stream(
     )
     if pricing is None:
         log("cost: unknown model price; set AGENTRT_PRICE_INPUT_HIT / _INPUT_MISS / _OUTPUT (per 1M tokens)")
-    return RunResult(status, final.get("step", 0), model_name, total, pricing, traces, sorted(fingerprints))
+    return RunResult(
+        status, final.get("step", 0), model_name, total, pricing, traces, sorted(fingerprints), shrinks, largest_prompt
+    )
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -173,6 +192,10 @@ def main(argv: list[str] | None = None) -> int:
     p_run.add_argument("--task", required=True, help="task description")
     p_run.add_argument("--system-prompt", type=Path, default=DEFAULT_PROMPT)
     p_run.add_argument("--max-steps", type=int, default=30)
+    p_run.add_argument(
+        "--context-tokens", type=int, default=ContextConfig.max_tokens, metavar="N",
+        help="token budget for prompt and reply; 0 always sends the whole history (default: %(default)s)",
+    )
     p_run.add_argument("--trace", type=Path, help="write one JSON line per tool call to this file")
     p_run.add_argument("--mcp-config", type=Path, help='JSON file with "mcpServers" whose tools the agent may use')
     p_run.add_argument("--image", default=DEFAULT_IMAGE, help="Docker image the commands run in (default: %(default)s)")
@@ -185,6 +208,9 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     if args.no_sandbox and (args.setup or args.allow_host):
         parser.error("--setup and --allow-host need the sandbox")
+    if args.context_tokens < 0:
+        parser.error("--context-tokens must not be negative")
+    context = ContextConfig(args.context_tokens) if args.context_tokens else None
     sandbox = None
     if not args.no_sandbox:
         sandbox = SandboxConfig(
@@ -197,7 +223,10 @@ def main(argv: list[str] | None = None) -> int:
     system_prompt = args.system_prompt.read_text(encoding="utf-8")
     try:
         result = asyncio.run(
-            run(args.repo, args.task, system_prompt, args.max_steps, args.trace, args.mcp_config, sandbox)
+            run(
+                args.repo, args.task, system_prompt, args.max_steps, args.trace, args.mcp_config, sandbox,
+                context=context,
+            )
         )
     except (McpError, SandboxError, ToolRegistrationError) as exc:
         print(f"error: {exc}", file=sys.stderr)
