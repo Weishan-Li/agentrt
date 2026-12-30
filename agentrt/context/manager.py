@@ -6,7 +6,8 @@ in one batch until the prompt is well below the threshold again:
 1. outputs that a later call made obsolete, for example an earlier read of the same lines;
 2. the oldest large outputs, which move to files (a preview and the path stay);
 3. if that is not enough, the model condenses all but the latest turns into a summary;
-4. only if the prompt still exceeds the limit: outputs of the most recent turns, largest first.
+4. only if the prompt still exceeds the limit: outputs of the most recent turns, largest first,
+   and those of the very last turn, which the model has not seen yet, only after all others.
 
 Batches matter: any change to an earlier message makes the provider's prefix cache miss
 for everything after it. For the same reason a replaced output stays replaced.
@@ -150,12 +151,16 @@ class ContextManager:
             if tokens <= target:
                 break
             move_to_file(message)
-        older_tokens = (sum(map(message_tokens, _view(older, {**replaced, **new}))) + _tokens(notes or "")) * scale
+        # Without the earlier notes: they stay, so only new turns make another summary worth it.
+        older_tokens = sum(map(message_tokens, _view(older, {**replaced, **new}))) * scale
         worth_it = tokens > target and older_tokens >= limit * MIN_SUMMARY_SHARE
-        for message in sorted(candidates(recent), key=lambda m: len(m.content), reverse=True):
-            if tokens <= hard_limit:
-                break
-            move_to_file(message)
+        # The model asks again for an output it never saw, so those go last.
+        seen, unseen = _split_recent(recent, 1)
+        for part in (seen, unseen):
+            for message in sorted(candidates(part), key=lambda m: len(m.content), reverse=True):
+                if tokens <= hard_limit:
+                    break
+                move_to_file(message)
 
         if may_summarize and older and (worth_it or tokens > hard_limit):
             # Nothing is replaced yet, so the summary request still matches the cached prefix.

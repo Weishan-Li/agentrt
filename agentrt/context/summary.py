@@ -54,7 +54,8 @@ class HistorySummary:
         ):
             parts.append(f"{title}:\n" + ("\n".join(f"- {note}" for note in notes) or "- (none)"))
         if self.archives:
-            parts.append(f"The original turns are in {', '.join(self.archives)}; read only the part you need.")
+            folder = self.archives[0].rpartition("/")[0]
+            parts.append(f"The original turns are in {folder}/turns-<first>-<last>.txt; read only the part you need.")
         return "<history_summary>\n" + "\n\n".join(parts) + "\n</history_summary>"
 
 

@@ -52,7 +52,9 @@ class ChangeTracker:
                     for name in ("index", "objects")
                 )
                 if index.is_file():
-                    shutil.copyfile(index, temp / "index")  # spares reading files that did not change since
+                    # Spares reading files that did not change since. Git compares their times with that
+                    # of the index itself, so it must be kept.
+                    shutil.copy2(index, temp / "index")
                 (temp / "objects").mkdir()
                 self._env |= {
                     "GIT_OBJECT_DIRECTORY": str(temp / "objects"),

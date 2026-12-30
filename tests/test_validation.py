@@ -82,6 +82,17 @@ async def test_broken_test_is_sent_back(fixed_repo):
     assert "test_calc::test_average_empty" in model.prompts[2][-1].content
 
 
+async def test_edit_that_keeps_size_and_time_is_not_hidden_by_cached_bytecode(fixed_repo, monkeypatch):
+    monkeypatch.delenv("PYTHONDONTWRITEBYTECODE", raising=False)
+    # Python reuses a .pyc file if size and modification time (in seconds) of the source are the same.
+    validator = await start(fixed_repo)
+    source = fixed_repo / "calc.py"
+    time = source.stat().st_mtime_ns
+    edit(source, "return 0.0", "return 1.0")
+    os.utime(source, ns=(time, time))
+    assert "test_average_empty" in (await validator.check()).problems[0]
+
+
 async def test_run_fails_when_the_model_insists(buggy_repo):
     result, model, _ = await run(buggy_repo, [DONE], require_all_pass=True, max_rejections=2)
     assert result.status == RunStatus.CHECK_FAILED

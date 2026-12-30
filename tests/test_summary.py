@@ -14,7 +14,7 @@ from agentrt.runtime import RunStatus, build_graph
 from agentrt.sandbox import HostRunner
 from agentrt.tools import ToolExecutor, Workspace, make_basic_tools
 from agentrt.validation.structured import ask_structured
-from agentrt.context.summary import SummaryNotes
+from agentrt.context.summary import HistorySummary, SummaryNotes
 from conftest import ScriptedChatModel, tool_call
 
 NOTES = {"work_done": ["read the files"], "key_findings": ["the bug is in calc.py:5"], "open_questions": []}
@@ -98,10 +98,11 @@ async def test_long_run_goes_on_after_summaries(ws):
         assert_calls_have_results(prompt)
     assert "[summary] the first" in log
 
-    # Every original turn is in exactly one archive the last summary points to.
-    archives = [w.strip(",;") for w in last[2].content.split() if w.startswith(".agentrt/history/")]
+    # Every original turn is in exactly one archive, and the summary says where.
+    assert ".agentrt/history/turns-<first>-<last>.txt" in last[2].content
+    archives = list((ws.root / ".agentrt/history").iterdir())
     assert len(archives) == result.summaries
-    text = "".join((ws.root / path).read_text(encoding="utf-8") for path in archives)
+    text = "".join(path.read_text(encoding="utf-8") for path in archives)
     covered = text.count(": assistant ===")
     assert [text.count(f"thought {n} ") for n in range(covered)] == [1] * covered
     assert f"Your first {covered} turns" in last[2].content and "result of list_dir (success)" in text
@@ -117,6 +118,22 @@ async def test_summary_request_repeats_the_last_prompt(ws):
 async def test_later_summaries_build_on_the_earlier_one(ws):
     model, _, _ = await run(ws, [NOTES])
     assert "<history_summary>" not in str(model.requests[0]) and "the bug is in calc.py:5" in str(model.requests[1][2].content)
+
+
+def test_earlier_notes_do_not_make_a_summary_worth_it(ws):
+    notes = SummaryNotes(work_done=["w" * 5_000], key_findings=[], open_questions=[])
+    context = ContextManager(ContextConfig(LIMIT, reply_share=0), ws)
+
+    def history(size: int) -> list:
+        turns = [(r, ToolMessage("ok", tool_call_id=r.tool_calls[0]["id"], name="list_dir")) for r in thoughts(4, size)]
+        return [message for turn in turns for message in turn]
+
+    def cut(size: int) -> int | None:
+        summary = HistorySummary(0, 5, notes)
+        return context.assemble("S", "T", history(size), {}, summary=summary, may_summarize=True).summarize_until
+
+    assert cut(2_500) is None  # only one short turn is new
+    assert cut(2_900) == 2
 
 
 async def test_invalid_summary_is_retried_with_the_reason(ws):
