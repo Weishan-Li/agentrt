@@ -4,6 +4,7 @@ import sys
 
 from langchain_core.messages import AIMessage, HumanMessage, SystemMessage, ToolMessage
 
+from agentrt.cli import _stream
 from agentrt.runtime import RunStatus, build_graph
 from agentrt.sandbox import HostRunner
 from agentrt.tools import ToolExecutor, Workspace, make_basic_tools
@@ -87,3 +88,15 @@ async def test_malformed_tool_call_does_not_end_the_run(buggy_repo):
 
     assert [t.status for t in state["tool_traces"]] == ["invalid_args", "success"]
     assert state["status"] == RunStatus.DONE
+
+
+async def test_run_result_lists_the_backends_that_answered(buggy_repo):
+    replies = [tool_call("read_file", "c1", path="calc.py"), tool_call("read_file", "c2", path="calc.py"), AIMessage("ok")]
+    for reply, fingerprint in zip(replies, ["fp-b", "fp-a", "fp-b"]):
+        reply.response_metadata["system_fingerprint"] = fingerprint
+    ws = Workspace(buggy_repo)
+    tools = ToolExecutor(make_basic_tools(ws, HostRunner(ws.root)), ws)
+    graph = build_graph(ScriptedChatModel(replies=replies), tools, "SYSTEM")
+
+    result = await _stream(graph, "t", 10, "m", None, None, log=lambda text: None)
+    assert result.fingerprints == ["fp-a", "fp-b"]

@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import datetime, timezone
 
 import pytest
 from langchain_core.messages import AIMessage
@@ -57,6 +57,18 @@ def test_deepseek_cache_hits_are_read_from_raw_usage():
     assert usage_from_message(deepseek_reply(1_000_000, 900_000, 100_000), FLASH, SATURDAY_10AM).cost == pytest.approx(
         0.518
     )
+
+
+@pytest.mark.parametrize(
+    ("at", "hour"), [(MONDAY_10AM, 12), (MONDAY_10AM.replace(hour=14), 18), (MONDAY_1PM, None), (SATURDAY_10AM, None)]
+)
+def test_peak_ends(at, hour):
+    expected = None if hour is None else at.replace(hour=hour)
+    assert FLASH.peak_ends(at.astimezone(timezone.utc)) == expected
+
+
+def test_no_waiting_without_a_cheaper_period():
+    assert Pricing(input_hit=0.1, input_miss=1.0, output=2.0).peak_ends(MONDAY_10AM) is None
 
 
 def test_openai_style_cache_read_is_preferred():

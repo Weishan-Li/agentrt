@@ -78,6 +78,8 @@ class RunResult:
     usage: Usage
     pricing: Pricing | None
     tool_traces: list[ToolTrace]
+    # Backend configurations the provider reported. A new one can mean a new model behind the same name.
+    fingerprints: list[str]
 
 
 async def run(
@@ -122,6 +124,7 @@ async def _stream(
     final: dict = {}
     total = Usage()
     traces: list[ToolTrace] = []
+    fingerprints: set[str] = set()
     if trace_file is not None:
         trace_file.write_text("", encoding="utf-8")
     async for update in graph.astream(
@@ -143,6 +146,8 @@ async def _stream(
                         f.write(trace.to_json() + "\n")
             for msg in delta.get("messages", []):
                 if isinstance(msg, AIMessage):
+                    if fingerprint := msg.response_metadata.get("system_fingerprint"):
+                        fingerprints.add(fingerprint)
                     for call in msg.tool_calls:
                         log(f"[call] {call['name']} {call['args']}")
                     if not msg.tool_calls and msg.content:
@@ -157,7 +162,7 @@ async def _stream(
     )
     if pricing is None:
         log("cost: unknown model price; set AGENTRT_PRICE_INPUT_HIT / _INPUT_MISS / _OUTPUT (per 1M tokens)")
-    return RunResult(status, final.get("step", 0), model_name, total, pricing, traces)
+    return RunResult(status, final.get("step", 0), model_name, total, pricing, traces, sorted(fingerprints))
 
 
 def main(argv: list[str] | None = None) -> int:

@@ -5,6 +5,8 @@
 
 Every task starts from the repository in its official image. The agent sees only
 the issue text; the hidden tests stay in the dataset and are applied by the harness.
+
+No task starts while the model costs its peak price; the run waits and then goes on.
 """
 
 from __future__ import annotations
@@ -27,6 +29,7 @@ from pathlib import Path
 
 from agentrt.cli import DEFAULT_PROMPT, _load_dotenv, run
 from agentrt.models import ModelConfig
+from agentrt.observability import Pricing, pricing_for
 from agentrt.sandbox import SandboxConfig
 
 HERE = Path(__file__).resolve().parent
@@ -152,6 +155,18 @@ def remove_tree(path: Path) -> None:
 # --- solve and judge ------------------------------------------------------------
 
 
+async def wait_for_offpeak(
+    pricing: Pricing | None, name: str, now=lambda: datetime.now().astimezone(), sleep=asyncio.sleep
+) -> None:
+    announced = False
+    while pricing is not None and (end := pricing.peak_ends(now())):
+        if not announced:
+            print(f"[{name}] waiting for off-peak prices at {end:%H:%M} Beijing time; --allow-peak starts now", flush=True)
+            announced = True
+        # Short sleeps: a long one would run late if the computer is suspended meanwhile.
+        await sleep(min(60.0, (end - now()).total_seconds()))
+
+
 async def solve(task: dict, folder: Path, max_steps: int, keep_repo: bool) -> dict:
     """Run the agent on one task. A crash is recorded as a failed task, not raised."""
     name = task["instance_id"]
@@ -189,6 +204,7 @@ async def solve(task: dict, folder: Path, max_steps: int, keep_repo: bool) -> di
                 "reasoning_tokens": usage.reasoning_tokens,
                 "cost": None if usage.cost is None else round(usage.cost, 4),
                 "currency": result.pricing.currency if result.pricing else None,
+                "fingerprints": result.fingerprints,
                 "tool_calls": len(result.tool_traces),
                 "tool_failures": sum(t.status != "success" for t in result.tool_traces),
             }
@@ -262,11 +278,15 @@ def _cost(records: list[dict]) -> str:
     return text if len(known) == len(records) else f"at least {text}"
 
 
-async def solve_all(tasks: list[dict], folder: Path, max_steps: int, concurrency: int, keep_repo: bool) -> list[dict]:
+async def solve_all(
+    tasks: list[dict], folder: Path, max_steps: int, concurrency: int, keep_repo: bool, wait_pricing: Pricing | None
+) -> list[dict]:
+    """Solve the tasks; with wait_pricing, start none of them during its peak hours."""
     slots = asyncio.Semaphore(concurrency)
 
     async def one(task: dict) -> dict:
         async with slots:
+            await wait_for_offpeak(wait_pricing, task["instance_id"])
             return await solve(task, folder / task["instance_id"], max_steps, keep_repo)
 
     return list(await asyncio.gather(*(one(task) for task in tasks)))
@@ -279,6 +299,7 @@ def main() -> int:
     parser.add_argument("--max-steps", type=int, default=50)
     parser.add_argument("--concurrency", type=int, default=3, help="tasks to run at the same time")
     parser.add_argument("--keep-repos", action="store_true", help="keep the repositories the agent worked in")
+    parser.add_argument("--allow-peak", action="store_true", help="start tasks at peak prices instead of waiting")
     args = parser.parse_args()
 
     if hasattr(sys.stdout, "reconfigure"):
@@ -300,7 +321,13 @@ def main() -> int:
             print(f"{name}: {'resolved' if name in resolved else 'NOT resolved'}")
         return 0 if resolved == set(names) else 1
 
-    records = asyncio.run(solve_all(tasks, folder, args.max_steps, args.concurrency, args.keep_repos))
+    wait_pricing = None if args.allow_peak else pricing_for(config.model)
+    records = asyncio.run(
+        solve_all(tasks, folder, args.max_steps, args.concurrency, args.keep_repos, wait_pricing)
+    )
+    fingerprints = {f for r in records for f in r.get("fingerprints", [])}
+    if len(fingerprints) > 1:
+        print(f"warning: the model's backend changed during the run: {', '.join(sorted(fingerprints))}")
     # Saved before judging, so a harness failure does not lose the paid part.
     _save(folder, config, args.max_steps, mini, records)
     predictions = [
