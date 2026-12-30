@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import os
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Protocol
 
@@ -12,9 +13,11 @@ from agentrt.sandbox.process import child_env, communicate
 
 class CommandRunner(Protocol):
     description: str  # told to the model as part of the tool description
+    root: str  # the workspace as the commands see it, with forward slashes
 
-    async def run(self, command: str) -> tuple[int, bytes]:
-        """Run a shell command in the workspace; return exit code and combined output.
+    async def run(self, command: str, env: Mapping[str, str] | None = None) -> tuple[int, bytes]:
+        """Run a shell command in the workspace, with extra environment variables; return
+        exit code and combined output.
 
         Cancelling the call must kill the command and everything it started.
         """
@@ -28,12 +31,13 @@ class HostRunner:
 
     def __init__(self, root: Path):
         self._root = root
+        self.root = root.as_posix()
 
-    async def run(self, command: str) -> tuple[int, bytes]:
+    async def run(self, command: str, env: Mapping[str, str] | None = None) -> tuple[int, bytes]:
         proc = await asyncio.create_subprocess_shell(
             command,
             cwd=self._root,
-            env=child_env(),
+            env={**child_env(), **(env or {})},
             stdin=asyncio.subprocess.DEVNULL,  # an interactive prompt fails at once instead of hanging
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.STDOUT,

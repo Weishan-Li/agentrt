@@ -32,6 +32,7 @@ from agentrt.context import ContextConfig
 from agentrt.models import ModelConfig
 from agentrt.observability import Pricing, pricing_for
 from agentrt.sandbox import SandboxConfig
+from agentrt.validation import ChangeTracker
 
 HERE = Path(__file__).resolve().parent
 RUNS = HERE / "runs"
@@ -117,34 +118,6 @@ def extract(archive: bytes, dest: Path) -> None:
             tar.extract(member, dest, filter="tar")
 
 
-def snapshot(repo: Path) -> str:
-    """Store the working tree as a git tree object, without touching the repository's own index."""
-    index = repo.parent / "snapshot.index"
-    shutil.copyfile(repo / ".git" / "index", index)
-    git(repo, "add", "--all", index=index)
-    return git(repo, "write-tree", index=index).decode().strip()
-
-
-def git(repo: Path, *args: str, index: Path | None = None) -> bytes:
-    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
-    # The user's own settings, such as autocrlf, would change the patch.
-    env |= {"GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull}
-    if index is not None:
-        env["GIT_INDEX_FILE"] = str(index)
-    settings = ["-c", "core.longpaths=true"]
-    if os.name == "nt":
-        settings += ["-c", "core.fileMode=false", "-c", "core.symlinks=false"]
-    done = subprocess.run(["git", *settings, *args], cwd=repo, env=env, capture_output=True)
-    if done.returncode != 0:
-        raise RuntimeError(f"git {args[0]} failed: {done.stderr.decode(errors='replace').strip()}")
-    return done.stdout
-
-
-def make_patch(repo: Path, before: str) -> str:
-    """Everything the agent changed since the snapshot, new files included."""
-    return git(repo, "diff", "--binary", "--no-color", before, snapshot(repo)).decode("utf-8", errors="replace")
-
-
 def remove_tree(path: Path) -> None:
     def retry(function, name, _exc):
         os.chmod(name, stat.S_IWRITE)  # git's object files are read-only
@@ -178,7 +151,8 @@ async def solve(task: dict, folder: Path, max_steps: int, keep_repo: bool, conte
     with (folder / "agent.log").open("w", encoding="utf-8", buffering=1) as log:
         try:
             await asyncio.to_thread(checkout, task["image"], repo)
-            before = await asyncio.to_thread(snapshot, repo)
+            # The user's own git settings, such as autocrlf, would change the patch.
+            tracker = await asyncio.to_thread(ChangeTracker, repo, use_user_config=False)
             start = time.perf_counter()
             result = await run(
                 repo,
@@ -212,7 +186,8 @@ async def solve(task: dict, folder: Path, max_steps: int, keep_repo: bool, conte
                 "tool_calls": len(result.tool_traces),
                 "tool_failures": sum(t.status != "success" for t in result.tool_traces),
             }
-            record["patch"] = await asyncio.to_thread(make_patch, repo, before)
+            record["patch"] = await asyncio.to_thread(tracker.patch)
+            tracker.close()
         except Exception as exc:
             record["error"] = f"{type(exc).__name__}: {exc}"
             traceback.print_exc(file=log)

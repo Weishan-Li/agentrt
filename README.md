@@ -8,7 +8,7 @@
 
 | 部分 | 位置 | 说明 |
 | --- | --- | --- |
-| 主图 | `agentrt/runtime/graph.py` | 上下文组装 → 模型调用 → 工具执行 → 终止判断，步数上限 |
+| 主图 | `agentrt/runtime/graph.py` | 上下文组装 → 模型调用 → 工具执行 → 终止判断，步数上限；模型停止调用工具时先检查结果，不通过就退回继续修 |
 | 模型适配 | `agentrt/models.py` | 任意 OpenAI 兼容接口，温度默认 0；`AGENTRT_THINKING` 开关思考模式，并在后续请求中回传思考内容（DeepSeek 用工具时的要求） |
 | 上下文组装 | `agentrt/context/assembler.py` | 固定顺序：系统区 → 任务区 → 工作区 |
 | 上下文预算 | `agentrt/context/manager.py` | 每次请求都不超过 Token 预算（默认 128,000，含回复预留）：先去掉已过时的工具输出，再把较早的大段输出移到文件，只留预览和路径；仍放不下时以 `context_limit` 结束。成批处理，减少前缀缓存失效；`--context-tokens 0` 关闭 |
@@ -19,6 +19,7 @@
 | 调用追踪 | `agentrt/observability/tool_trace.py` | 每次工具调用记录参数摘要、耗时、状态、重试次数、是否降级、调用者；`--trace FILE` 导出 JSONL |
 | 用量与费用 | `agentrt/observability/usage.py` | 每次模型调用记录输入（含缓存命中）、输出（含思考）Token 和费用，按调用时刻区分 DeepSeek 高峰/空闲价；其他模型用 `AGENTRT_PRICE_*` 环境变量配置价格 |
 | 沙箱 | `agentrt/sandbox/` | 每次运行一个 Docker 容器，模型的命令只在里面执行：默认断网，限制内存、CPU 和进程数，非 root 且无特权，超时会杀掉容器里的所有相关进程 |
+| 结果校验 | `agentrt/validation/` | 模型说完成不算数，由程序跑测试、检查改动；见[结果校验](#结果校验) |
 | 命令行 | `agentrt/cli.py` | `agentrt run --repo ... --task ...`，每轮和结束时打印用量与费用 |
 | 示范 Agent | `examples/coding_agent/` | 编程 Agent 的系统提示词 |
 | 演示仓库 | `examples/buggy_repo/` | 一个带 bug 的小仓库 |
@@ -36,7 +37,7 @@ python -m venv .venv
 
 ```powershell
 Copy-Item -Recurse examples\buggy_repo $env:TEMP\buggy_repo
-.venv\Scripts\agentrt run --repo $env:TEMP\buggy_repo --task "test_calc.py 里的测试失败了，修好 calc.py" --setup "pip install -q pytest"
+.venv\Scripts\agentrt run --repo $env:TEMP\buggy_repo --task "test_calc.py 里的测试失败了，修好 calc.py" --setup "pip install -q pytest" --test "python -m pytest -q" --require-all-pass
 ```
 
 ## 沙箱
@@ -51,6 +52,26 @@ Copy-Item -Recurse examples\buggy_repo $env:TEMP\buggy_repo
 | `--no-sandbox` | 不用容器，直接在本机执行命令，只用于可信场景 |
 
 沙箱管的是 `run_command`。文件工具在本机进程里执行，靠路径检查限定在仓库内；MCP Server 也在沙箱之外运行，只接入你信任的。Agent 改过的代码在你自己的机器上运行之前，请先看一遍 diff。
+
+## 结果校验
+
+加上 `--test` 后，程序在 Agent 开始前先跑一遍测试作为基线，Agent 说完成时再跑一遍。以下情况不通过，具体问题会发回给 Agent 继续修：
+
+- 原来通过的测试现在失败、被跳过或消失，或者新增的测试失败
+- 原有测试被删除或改弱。Python 文件按语法树比较，只允许新增测试、断言和参数化用例；其他测试文件只允许加行
+- 改了允许范围以外的文件（设置了 `--allow-path` 时）
+
+最多退回 3 次，每次算一步。仍不通过或步数用完时以 `check_failed` 结束，工作目录保持原样。
+
+| 参数 | 说明 |
+| --- | --- |
+| `--test` | 测试命令，在沙箱里执行。命令里用到 pytest 时能逐条对比；其他测试工具只看退出码，因此要求开始前是通过的 |
+| `--require-all-pass` | 开始前就失败的测试也必须通过，用于任务就是修好它们的情况。默认只列出，不算 Agent 的错 |
+| `--allow-path` | 只允许改动匹配的文件，例如 `"src/**"`，可重复 |
+| `--allow-test-changes` | 允许修改和删除原有测试，用于任务本身要改变预期行为的情况 |
+| `--test-timeout` | 跑一遍测试的超时秒数，默认 900 |
+
+已知的限制：时好时坏的测试可能被误算成 Agent 改坏的；测试和 Agent 在同一个容器里执行，能拦住偷懒，拦不住存心伪造测试环境的行为。
 
 ## 接入 MCP Server
 
@@ -91,7 +112,7 @@ Copy-Item -Recurse examples\buggy_repo $env:TEMP\buggy_repo
 
 - [x] M0 骨架
 - [x] M1 工具层 + 沙箱 + MCP
-- [ ] M2 上下文 + 校验（Token 预算已完成）
+- [ ] M2 上下文 + 校验（Token 预算、结果校验已完成）
 - [ ] M3 运行时控制
 - [ ] M4 权限
 - [ ] M5 记忆 + 服务化

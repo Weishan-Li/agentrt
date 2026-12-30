@@ -10,16 +10,8 @@ from datetime import datetime, timedelta
 import pytest
 
 from agentrt.observability.usage import BEIJING, PRICE_TABLE
-from evals.swebench.run import (
-    extract,
-    format_table,
-    git,
-    load_tasks,
-    make_patch,
-    remove_tree,
-    snapshot,
-    wait_for_offpeak,
-)
+from agentrt.validation import ChangeTracker
+from evals.swebench.run import extract, format_table, load_tasks, remove_tree, wait_for_offpeak
 
 
 def _tar(files: dict[str, bytes], links: dict[str, str] = {}) -> bytes:
@@ -39,12 +31,17 @@ def _tar(files: dict[str, bytes], links: dict[str, str] = {}) -> bytes:
     return buffer.getvalue()
 
 
+def git(repo, *args: str) -> bytes:
+    command = ["git", "-c", "core.autocrlf=false", *args]
+    return subprocess.run(command, cwd=repo, check=True, capture_output=True).stdout
+
+
 @pytest.fixture
 def repo(tmp_path):
     repo = tmp_path / "repo"
     files = {"a.py": b"x = 1\ny = 2\n", "crlf.txt": b"one\r\ntwo\r\n", ".gitignore": b"*.pyc\n"}
     extract(_tar(files, links={"link.py": "a.py"}), repo)
-    subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
+    git(repo, "init", "-q")
     git(repo, "add", "--all")
     git(repo, "-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "-qm", "base")
     return repo
@@ -52,13 +49,13 @@ def repo(tmp_path):
 
 def test_patch_holds_exactly_what_changed_and_applies_to_the_original(repo, tmp_path):
     (repo / "build.log").write_bytes(b"left over from the image\n")
-    before = snapshot(repo)
-    assert make_patch(repo, before) == ""
+    tracker = ChangeTracker(repo, use_user_config=False)
+    assert tracker.patch() == ""
 
     (repo / "a.py").write_bytes(b"x = 1\ny = 3\n")
     (repo / "new.py").write_bytes("s = '中文'\n".encode())
     (repo / "cache.pyc").write_bytes(b"ignored")
-    patch = make_patch(repo, before)
+    patch = tracker.patch()
     assert "+y = 3" in patch and "new.py" in patch and "中文" in patch
     assert not any(name in patch for name in ("build.log", "cache.pyc", "crlf.txt", "link.py"))
     assert git(repo, "diff", "--cached", "--name-only") == b""  # the repository's own index is untouched
@@ -71,7 +68,7 @@ def test_patch_holds_exactly_what_changed_and_applies_to_the_original(repo, tmp_
 
 
 def test_repo_copy_can_be_removed(repo):
-    snapshot(repo)
+    ChangeTracker(repo).close()
     remove_tree(repo)
     assert not repo.exists()
 

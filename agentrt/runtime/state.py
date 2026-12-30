@@ -9,13 +9,15 @@ from langgraph.graph.message import add_messages
 
 from agentrt.context import ContextShrink
 from agentrt.observability import ToolTrace, Usage
+from agentrt.validation import CheckResult
 
 
 class RunStatus(StrEnum):
     RUNNING = "running"
-    DONE = "done"  # the model stopped calling tools
+    DONE = "done"  # the model stopped calling tools, and the result check passed if there is one
     STEP_LIMIT = "step_limit"  # step budget used up
     CONTEXT_LIMIT = "context_limit"  # the prompt cannot be made small enough
+    CHECK_FAILED = "check_failed"  # the result was still rejected when the budget ran out
 
 
 class AgentState(TypedDict, total=False):
@@ -29,6 +31,8 @@ class AgentState(TypedDict, total=False):
     # The provider's token count of the last prompt divided by our estimate.
     token_scale: float
     context_shrinks: Annotated[list[ContextShrink], operator.add]
+    # One entry per result check, in order; all but the last were sent back to the model.
+    checks: Annotated[list[CheckResult], operator.add]
     step: int
     status: RunStatus
     # Summed over every model call in the run.

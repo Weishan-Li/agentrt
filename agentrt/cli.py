@@ -19,7 +19,7 @@ from agentrt.context import ContextConfig, ContextManager, ContextShrink
 from agentrt.models import ModelConfig, build_chat_model
 from agentrt.observability import Pricing, ToolTrace, Usage, pricing_for
 from agentrt.runtime import RunStatus, build_graph
-from agentrt.sandbox import DockerSandbox, HostRunner, SandboxConfig, SandboxError
+from agentrt.sandbox import CommandRunner, DockerSandbox, HostRunner, SandboxConfig, SandboxError
 from agentrt.sandbox.docker import DEFAULT_IMAGE, PYPI_HOSTS
 from agentrt.tools import (
     McpConfig,
@@ -30,6 +30,7 @@ from agentrt.tools import (
     connect_mcp_servers,
     make_basic_tools,
 )
+from agentrt.validation import CheckResult, ResultValidator, ValidationConfig, ValidationError
 
 DEFAULT_PROMPT = Path(__file__).resolve().parents[1] / "examples" / "coding_agent" / "system_prompt.md"
 
@@ -83,6 +84,7 @@ class RunResult:
     fingerprints: list[str]
     context_shrinks: list[ContextShrink]
     largest_prompt: int  # tokens, as counted by the provider
+    checks: list[CheckResult]  # empty without validation
 
 
 async def run(
@@ -96,8 +98,12 @@ async def run(
     log: Callable[[str], None] = print,
     command_timeout: float = 120.0,
     context: ContextConfig | None = ContextConfig(),
+    validation: ValidationConfig | None = None,
 ) -> RunResult:
-    """Run the agent on a repository. context=None sends the whole history every turn."""
+    """Run the agent on a repository. context=None sends the whole history every turn.
+
+    validation=None takes the model's word for it when it says the task is done.
+    """
     config = ModelConfig.from_env()
     pricing = pricing_for(config.model)
     workspace = Workspace(repo)
@@ -113,10 +119,26 @@ async def run(
         await stack.enter_async_context(connect_mcp_servers(registry, servers, workspace.root))
         tools = ToolExecutor(registry, workspace, caller=getpass.getuser())
         manager = ContextManager(context, workspace, tools.schemas()) if context else None
+        validator = await _start_validator(validation, workspace, runner, log) if validation else None
+        if validator:
+            stack.callback(validator.close)
         graph = build_graph(
-            build_chat_model(config), tools, system_prompt, max_steps=max_steps, pricing=pricing, context=manager
+            build_chat_model(config), tools, system_prompt, max_steps=max_steps, pricing=pricing, context=manager,
+            validator=validator,
         )
         return await _stream(graph, task, max_steps, config.model, pricing, trace_file, log)
+
+
+async def _start_validator(
+    config: ValidationConfig, workspace: Workspace, runner: CommandRunner, log: Callable[[str], None]
+) -> ResultValidator:
+    if config.test_command:
+        log(f"[check] running the tests before the agent starts: {config.test_command}")
+    validator = await ResultValidator.start(config, workspace, runner)
+    if validator.known_failures:
+        policy = "must pass in the end" if config.require_all_pass else "are not held against the agent"
+        log(f"[check] {len(validator.known_failures)} tests already fail and {policy}")
+    return validator
 
 
 async def _stream(
@@ -135,6 +157,7 @@ async def _stream(
     fingerprints: set[str] = set()
     shrinks: list[ContextShrink] = []
     largest_prompt = 0
+    checks: list[CheckResult] = []
     if trace_file is not None:
         trace_file.write_text("", encoding="utf-8")
     async for update in graph.astream(
@@ -151,6 +174,9 @@ async def _stream(
                     f"{shrink.superseded} outdated outputs dropped, {shrink.moved_to_files} moved to files"
                 )
                 shrinks.append(shrink)
+            for check in delta.get("checks", []):
+                checks.append(check)
+                log("[check] passed" if check.passed else "[check] rejected\n" + "\n".join(check.problems))
             if "usage" in delta:
                 total = total + delta["usage"]
                 largest_prompt = max(largest_prompt, delta["usage"].input_tokens)
@@ -177,10 +203,14 @@ async def _stream(
         f"tools: {len(traces)} calls, {failed} failed, {sum(t.retries for t in traces)} retries, "
         f"{sum(t.fallback_used for t in traces)} fallbacks"
     )
+    if checks and checks[-1].known_failures:
+        known = checks[-1].known_failures
+        log(f"check: {len(known)} tests failed before the run and still do: {_preview(', '.join(known))}")
     if pricing is None:
         log("cost: unknown model price; set AGENTRT_PRICE_INPUT_HIT / _INPUT_MISS / _OUTPUT (per 1M tokens)")
     return RunResult(
-        status, final.get("step", 0), model_name, total, pricing, traces, sorted(fingerprints), shrinks, largest_prompt
+        status, final.get("step", 0), model_name, total, pricing, traces, sorted(fingerprints), shrinks, largest_prompt,
+        checks,
     )
 
 
@@ -205,12 +235,39 @@ def main(argv: list[str] | None = None) -> int:
         help=f"host the setup command may reach over HTTPS; repeatable (default: {', '.join(PYPI_HOSTS)})",
     )
     p_run.add_argument("--no-sandbox", action="store_true", help="run commands directly on this machine; trusted use only")
+    p_check = p_run.add_argument_group(
+        "result check", "check the result when the agent says it is done; on with --test or --allow-path"
+    )
+    p_check.add_argument("--test", metavar="CMD", help="test command, run before the agent starts and at the end")
+    p_check.add_argument("--test-timeout", type=float, default=ValidationConfig.test_timeout, metavar="SECONDS")
+    p_check.add_argument(
+        "--require-all-pass", action="store_true",
+        help="also require tests that failed before the run to pass; use it when the task is to fix them",
+    )
+    p_check.add_argument(
+        "--allow-path", action="append", metavar="GLOB",
+        help="only files matching this pattern may change, for example 'src/**'; repeatable (default: every file)",
+    )
+    p_check.add_argument(
+        "--allow-test-changes", action="store_true", help="accept changed or deleted tests; use it when the task needs them"
+    )
     args = parser.parse_args(argv)
     if args.no_sandbox and (args.setup or args.allow_host):
         parser.error("--setup and --allow-host need the sandbox")
     if args.context_tokens < 0:
         parser.error("--context-tokens must not be negative")
     context = ContextConfig(args.context_tokens) if args.context_tokens else None
+    if args.require_all_pass and not args.test:
+        parser.error("--require-all-pass needs --test")
+    if args.test_timeout <= 0:
+        parser.error("--test-timeout must be positive")
+    if args.allow_test_changes and not (args.test or args.allow_path):
+        parser.error("--allow-test-changes needs --test or --allow-path")
+    validation = None
+    if args.test or args.allow_path:
+        validation = ValidationConfig(
+            args.test, args.test_timeout, args.require_all_pass, tuple(args.allow_path or ()), args.allow_test_changes
+        )
     sandbox = None
     if not args.no_sandbox:
         sandbox = SandboxConfig(
@@ -225,10 +282,10 @@ def main(argv: list[str] | None = None) -> int:
         result = asyncio.run(
             run(
                 args.repo, args.task, system_prompt, args.max_steps, args.trace, args.mcp_config, sandbox,
-                context=context,
+                context=context, validation=validation,
             )
         )
-    except (McpError, SandboxError, ToolRegistrationError) as exc:
+    except (McpError, SandboxError, ToolRegistrationError, ValidationError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
     return 0 if result.status == RunStatus.DONE else 1
