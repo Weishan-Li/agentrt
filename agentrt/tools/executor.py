@@ -43,8 +43,12 @@ class ToolExecutor:
         role: str = "main",
         caller: str = "local",
         max_output_bytes: int = MAX_OUTPUT_BYTES,
+        read_only: bool = False,
     ):
-        self._specs = registry.for_role(role)
+        """With read_only every other tool is unknown to this executor, whatever its roles say."""
+        self._specs = {
+            name: spec for name, spec in registry.for_role(role).items() if not read_only or spec.risk is Risk.READ_ONLY
+        }
         self._workspace = workspace
         self._caller = caller
         self._max_output_bytes = max_output_bytes

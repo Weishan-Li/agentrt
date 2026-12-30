@@ -18,6 +18,8 @@ and off for ablation without touching the graph.
 
 from __future__ import annotations
 
+from typing import TYPE_CHECKING
+
 from langchain_core.language_models import BaseChatModel
 from langchain_core.messages import AIMessage, HumanMessage
 from langgraph.graph import END, START, StateGraph
@@ -29,6 +31,9 @@ from agentrt.runtime.state import AgentState, RunStatus
 from agentrt.tools import ToolExecutor
 from agentrt.validation import ResultValidator
 
+if TYPE_CHECKING:
+    from agentrt.runtime.explore import Explorer
+
 
 def build_graph(
     model: BaseChatModel,
@@ -38,6 +43,7 @@ def build_graph(
     pricing: Pricing | None = None,
     context: ContextManager | None = None,
     validator: ResultValidator | None = None,
+    explorer: Explorer | None = None,
 ) -> CompiledStateGraph:
     """Without a context manager the model always gets the whole history."""
     bound_model = model.bind_tools(tools.schemas())
@@ -83,7 +89,12 @@ def build_graph(
         last = state["messages"][-1]
         assert isinstance(last, AIMessage)
         messages, traces = await tools.execute(last)
-        return {"messages": messages, "tool_traces": traces}
+        update = {"messages": messages, "tool_traces": traces}
+        if explorer is not None:
+            usage, nested = explorer.drain()
+            if usage.calls:
+                update |= {"usage": usage, "tool_traces": [*traces, *nested]}
+        return update
 
     async def check_termination(state: AgentState) -> dict:
         step = state.get("step", 0) + 1

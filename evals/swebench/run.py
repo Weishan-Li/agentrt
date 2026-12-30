@@ -31,6 +31,7 @@ from agentrt.cli import DEFAULT_PROMPT, _load_dotenv, run
 from agentrt.context import ContextConfig
 from agentrt.models import ModelConfig
 from agentrt.observability import Pricing, pricing_for
+from agentrt.runtime import ExploreConfig
 from agentrt.sandbox import SandboxConfig
 from agentrt.validation import ChangeTracker
 
@@ -141,7 +142,9 @@ async def wait_for_offpeak(
         await sleep(min(60.0, (end - now()).total_seconds()))
 
 
-async def solve(task: dict, folder: Path, max_steps: int, keep_repo: bool, context: ContextConfig | None) -> dict:
+async def solve(
+    task: dict, folder: Path, max_steps: int, keep_repo: bool, context: ContextConfig | None, explore: ExploreConfig | None
+) -> dict:
     """Run the agent on one task. A crash is recorded as a failed task, not raised."""
     name = task["instance_id"]
     folder.mkdir(parents=True)
@@ -168,6 +171,7 @@ async def solve(task: dict, folder: Path, max_steps: int, keep_repo: bool, conte
                 log=lambda text: print(text, file=log),
                 command_timeout=COMMAND_TIMEOUT,
                 context=context,
+                explore=explore,
             )
             usage = result.usage
             record |= {
@@ -184,6 +188,7 @@ async def solve(task: dict, folder: Path, max_steps: int, keep_repo: bool, conte
                 "context_shrinks": len(result.context_shrinks),
                 "summaries": result.summaries,
                 "failed_summaries": result.failed_summaries,
+                "explorations": sum(t.tool == "explore" for t in result.tool_traces),
                 "fingerprints": result.fingerprints,
                 "tool_calls": len(result.tool_traces),
                 "tool_failures": sum(t.status != "success" for t in result.tool_traces),
@@ -261,7 +266,7 @@ def _cost(records: list[dict]) -> str:
 
 async def solve_all(
     tasks: list[dict], folder: Path, max_steps: int, concurrency: int, keep_repo: bool, wait_pricing: Pricing | None,
-    context: ContextConfig | None,
+    context: ContextConfig | None, explore: ExploreConfig | None,
 ) -> list[dict]:
     """Solve the tasks; with wait_pricing, start none of them during its peak hours."""
     slots = asyncio.Semaphore(concurrency)
@@ -269,7 +274,7 @@ async def solve_all(
     async def one(task: dict) -> dict:
         async with slots:
             await wait_for_offpeak(wait_pricing, task["instance_id"])
-            return await solve(task, folder / task["instance_id"], max_steps, keep_repo, context)
+            return await solve(task, folder / task["instance_id"], max_steps, keep_repo, context, explore)
 
     return list(await asyncio.gather(*(one(task) for task in tasks)))
 
@@ -281,6 +286,7 @@ def main() -> int:
     parser.add_argument("--max-steps", type=int, default=50)
     parser.add_argument("--context-tokens", type=int, default=ContextConfig.max_tokens, help="0 turns the budget off")
     parser.add_argument("--no-summary", action="store_true", help="shrink the context without calling the model")
+    parser.add_argument("--explore", action="store_true", help="give the agent the explore tool")
     parser.add_argument("--concurrency", type=int, default=3, help="tasks to run at the same time")
     parser.add_argument("--keep-repos", action="store_true", help="keep the repositories the agent worked in")
     parser.add_argument("--allow-peak", action="store_true", help="start tasks at peak prices instead of waiting")
@@ -290,6 +296,7 @@ def main() -> int:
         sys.stdout.reconfigure(encoding="utf-8", errors="replace")
     _load_dotenv(Path.cwd() / ".env")
     context = ContextConfig(args.context_tokens, summarize=not args.no_summary) if args.context_tokens else None
+    explore = ExploreConfig() if args.explore else None
     mini, tasks = load_tasks(args.tasks)
     names = [task["instance_id"] for task in tasks]
     config = None if args.gold else ModelConfig.from_env()
@@ -308,13 +315,13 @@ def main() -> int:
 
     wait_pricing = None if args.allow_peak else pricing_for(config.model)
     records = asyncio.run(
-        solve_all(tasks, folder, args.max_steps, args.concurrency, args.keep_repos, wait_pricing, context)
+        solve_all(tasks, folder, args.max_steps, args.concurrency, args.keep_repos, wait_pricing, context, explore)
     )
     fingerprints = {f for r in records for f in r.get("fingerprints", [])}
     if len(fingerprints) > 1:
         print(f"warning: the model's backend changed during the run: {', '.join(sorted(fingerprints))}")
     # Saved before judging, so a harness failure does not lose the paid part.
-    _save(folder, config, args.max_steps, context, mini, records)
+    _save(folder, config, args.max_steps, context, explore, mini, records)
     predictions = [
         {"instance_id": r["task"], "model_name_or_path": f"agentrt-{model}", "model_patch": r["patch"]} for r in records
     ]
@@ -323,13 +330,14 @@ def main() -> int:
         record["resolved"] = record["task"] in report["resolved_ids"]
         if record["task"] in report.get("error_ids", []):
             record["judge_error"] = True
-    _save(folder, config, args.max_steps, context, mini, records)
+    _save(folder, config, args.max_steps, context, explore, mini, records)
     print("\n" + format_table(records))
     return 0
 
 
 def _save(
-    folder: Path, config: ModelConfig, max_steps: int, context: ContextConfig | None, mini: dict, records: list[dict]
+    folder: Path, config: ModelConfig, max_steps: int, context: ContextConfig | None, explore: ExploreConfig | None,
+    mini: dict, records: list[dict],
 ) -> None:
     commit = subprocess.run(
         ["git", "describe", "--always", "--dirty"], cwd=HERE, capture_output=True, text=True
@@ -338,7 +346,7 @@ def _save(
         "date": f"{datetime.now():%Y-%m-%d}", "commit": commit, "model": config.model,
         "thinking": config.thinking or "provider default", "temperature": config.temperature,
         "max_steps": max_steps, "context_tokens": context.max_tokens if context else None,
-        "summarize": bool(context and context.summarize),
+        "summarize": bool(context and context.summarize), "explore": explore is not None,
         "dataset": mini["dataset"], "results": records,
     }
     text = json.dumps(summary, indent=2, ensure_ascii=False) + "\n"
