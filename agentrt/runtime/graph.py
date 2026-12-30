@@ -8,7 +8,8 @@
                   +------------------------(continue)------------------------------+
                                                          (STEP_LIMIT) --> END
 
-assemble_context goes to END (CONTEXT_LIMIT) when the prompt cannot fit its budget.
+assemble_context goes to END (CONTEXT_LIMIT) when the prompt cannot fit its budget, and to
+summarize_history and back when older turns must be condensed first.
 Without a validator the run is DONE as soon as the model stops calling tools.
 
 Each node calls exactly one module, so later milestones can switch modules on
@@ -23,7 +24,7 @@ from langgraph.graph import END, START, StateGraph
 from langgraph.graph.state import CompiledStateGraph
 
 from agentrt.context import ContextManager, assemble_messages
-from agentrt.observability import Pricing, usage_from_message
+from agentrt.observability import Pricing, Usage, usage_from_message
 from agentrt.runtime.state import AgentState, RunStatus
 from agentrt.tools import ToolExecutor
 from agentrt.validation import ResultValidator
@@ -46,14 +47,29 @@ def build_graph(
         if context is None:
             return {"prompt": assemble_messages(system_prompt, state["task"], history), "status": RunStatus.RUNNING}
         fitted = context.assemble(
-            system_prompt, state["task"], history, state.get("replaced", {}), state.get("token_scale", 1.0)
+            system_prompt, state["task"], history, state.get("replaced", {}), state.get("token_scale", 1.0),
+            state.get("summary"), context.may_summarize(history, state.get("summary_failures", [])),
         )
+        if fitted.summarize_until is not None:
+            return {"summarize_until": fitted.summarize_until, "status": RunStatus.RUNNING}
         return {
             "prompt": fitted.messages,
+            "summarize_until": None,
             "replaced": fitted.replaced,
             "context_shrinks": [fitted.shrink] if fitted.shrink else [],
             "status": RunStatus.RUNNING if fitted.fits else RunStatus.CONTEXT_LIMIT,
         }
+
+    async def summarize_history(state: AgentState) -> dict:
+        history = state["messages"]
+        result = await context.summarize(
+            bound_model, system_prompt, state["task"], history, state.get("replaced", {}), state["summarize_until"],
+            state.get("summary"),
+        )
+        usage = sum((usage_from_message(reply, pricing) for reply in result.replies), Usage())
+        if result.summary is None:
+            return {"usage": usage, "summary_failures": [len(history)], "summary_errors": result.errors}
+        return {"usage": usage, "summary": result.summary, "summary_errors": result.errors}
 
     async def call_model(state: AgentState) -> dict:
         reply = await bound_model.ainvoke(state["prompt"])
@@ -75,7 +91,9 @@ def build_graph(
         return {"step": step, "status": status}
 
     def after_assembly(state: AgentState) -> str:
-        return END if state["status"] == RunStatus.CONTEXT_LIMIT else "call_model"
+        if state["status"] == RunStatus.CONTEXT_LIMIT:
+            return END
+        return "call_model" if state.get("summarize_until") is None else "summarize_history"
 
     def after_model(state: AgentState) -> str:
         last = state["messages"][-1]
@@ -105,12 +123,14 @@ def build_graph(
 
     graph = StateGraph(AgentState)
     graph.add_node("assemble_context", assemble_context)
+    graph.add_node("summarize_history", summarize_history)
     graph.add_node("call_model", call_model)
     graph.add_node("execute_tools", execute_tools)
     graph.add_node("check_termination", check_termination)
     graph.add_node("validate_result", validate_result)
     graph.add_edge(START, "assemble_context")
-    graph.add_conditional_edges("assemble_context", after_assembly, ["call_model", END])
+    graph.add_conditional_edges("assemble_context", after_assembly, ["call_model", "summarize_history", END])
+    graph.add_edge("summarize_history", "assemble_context")
     graph.add_conditional_edges("call_model", after_model, ["execute_tools", "validate_result"])
     graph.add_edge("execute_tools", "check_termination")
     graph.add_conditional_edges("check_termination", after_check, ["assemble_context", END])

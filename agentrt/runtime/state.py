@@ -7,7 +7,7 @@ from typing import Annotated, TypedDict
 from langchain_core.messages import BaseMessage
 from langgraph.graph.message import add_messages
 
-from agentrt.context import ContextShrink
+from agentrt.context import ContextShrink, HistorySummary
 from agentrt.observability import ToolTrace, Usage
 from agentrt.validation import CheckResult
 
@@ -30,6 +30,13 @@ class AgentState(TypedDict, total=False):
     replaced: Annotated[dict[str, str], operator.or_]
     # The provider's token count of the last prompt divided by our estimate.
     token_scale: float
+    # Replaces the oldest messages in the prompt; `messages` itself keeps everything.
+    summary: HistorySummary
+    # Set by assemble_context when the history up to this message must be summarized first.
+    summarize_until: int | None
+    # Length of the history at each failed summary.
+    summary_failures: Annotated[list[int], operator.add]
+    summary_errors: list[str]  # why attempts of the latest summary were rejected
     context_shrinks: Annotated[list[ContextShrink], operator.add]
     # One entry per result check, in order; all but the last were sent back to the model.
     checks: Annotated[list[CheckResult], operator.add]

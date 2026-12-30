@@ -9,7 +9,9 @@ import os
 def child_env() -> dict[str, str]:
     """Environment for host subprocesses, without the runtime's own settings (they include the API key)."""
     env = {k: v for k, v in os.environ.items() if not k.upper().startswith("AGENTRT_")}
-    return {**env, "PYTHONUTF8": "1", "PYTHONIOENCODING": "utf-8"}
+    # No .pyc files, as in the sandbox: after an edit within the same second that keeps the
+    # file size, Python would run the old bytecode.
+    return {**env, "PYTHONUTF8": "1", "PYTHONIOENCODING": "utf-8", "PYTHONDONTWRITEBYTECODE": "1"}
 
 
 async def communicate(proc: asyncio.subprocess.Process, own_group: bool = False) -> tuple[bytes, bytes]:

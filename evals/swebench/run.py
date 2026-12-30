@@ -182,6 +182,8 @@ async def solve(task: dict, folder: Path, max_steps: int, keep_repo: bool, conte
                 "currency": result.pricing.currency if result.pricing else None,
                 "largest_prompt": result.largest_prompt,
                 "context_shrinks": len(result.context_shrinks),
+                "summaries": result.summaries,
+                "failed_summaries": result.failed_summaries,
                 "fingerprints": result.fingerprints,
                 "tool_calls": len(result.tool_traces),
                 "tool_failures": sum(t.status != "success" for t in result.tool_traces),
@@ -278,6 +280,7 @@ def main() -> int:
     parser.add_argument("--tasks", nargs="+", metavar="ID", help="only these tasks of the mini set")
     parser.add_argument("--max-steps", type=int, default=50)
     parser.add_argument("--context-tokens", type=int, default=ContextConfig.max_tokens, help="0 turns the budget off")
+    parser.add_argument("--no-summary", action="store_true", help="shrink the context without calling the model")
     parser.add_argument("--concurrency", type=int, default=3, help="tasks to run at the same time")
     parser.add_argument("--keep-repos", action="store_true", help="keep the repositories the agent worked in")
     parser.add_argument("--allow-peak", action="store_true", help="start tasks at peak prices instead of waiting")
@@ -286,7 +289,7 @@ def main() -> int:
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8", errors="replace")
     _load_dotenv(Path.cwd() / ".env")
-    context = ContextConfig(args.context_tokens) if args.context_tokens else None
+    context = ContextConfig(args.context_tokens, summarize=not args.no_summary) if args.context_tokens else None
     mini, tasks = load_tasks(args.tasks)
     names = [task["instance_id"] for task in tasks]
     config = None if args.gold else ModelConfig.from_env()
@@ -335,6 +338,7 @@ def _save(
         "date": f"{datetime.now():%Y-%m-%d}", "commit": commit, "model": config.model,
         "thinking": config.thinking or "provider default", "temperature": config.temperature,
         "max_steps": max_steps, "context_tokens": context.max_tokens if context else None,
+        "summarize": bool(context and context.summarize),
         "dataset": mini["dataset"], "results": records,
     }
     text = json.dumps(summary, indent=2, ensure_ascii=False) + "\n"

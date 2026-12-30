@@ -83,6 +83,13 @@ def test_recent_outputs_are_replaced_only_to_meet_the_limit(ws):
     assert list(result.replaced) == ["t2"] and result.fits
 
 
+def test_outputs_the_model_has_not_seen_yet_are_replaced_last(ws):
+    seen, unseen = "s" * 6_000, "u" * 9_000
+    history = flat([turn(1, content=seen), turn(2, content=seen), turn(3, content=unseen)])
+    result = manager(ws, 6_800).assemble("SYS", "T", history, {})
+    assert list(result.replaced) == ["t1"] and result.fits  # not t3, although it is larger
+
+
 def test_limit_leaves_room_for_a_wrong_estimate(ws):
     # Seen with DeepSeek: 7,435 tokens estimated, 8,213 counted, limit 7,650.
     history = flat([turn(1, content="1 " * 11_000)])
